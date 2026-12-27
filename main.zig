@@ -348,9 +348,9 @@ pub fn main() !void {
     if (info.sweep) |p| {
         var cfg = observer_config(isr_hz);
         cfg.inject_hz = p.hz;
-        // The observer asks for a phase voltage and inv_clarke({v, 0}) turns it
-        // into 1.5*v line to line; the sweep measured the line to line value.
-        cfg.inject_volts = p.volts_ab / 1.5;
+        // Both the observer and the sweep express the excitation as the
+        // amplitude of the alpha-beta voltage vector, so this is a direct copy.
+        cfg.inject_volts = p.volts;
         observer = hfi.Observer.init(cfg);
     }
 
@@ -651,21 +651,22 @@ fn log_line(comptime fmt: []const u8, args: anytype) void {
 // Current path self test
 // ---------------------------------------------------------------------------
 //
-// HFI stands or falls with one number: how much current the injected voltage
-// really produces. `iapp: 0` in a log cannot tell "no current at all" from
-// "current below one count" (one count is 40 mA), and the raw peak to peak is
-// jumpy enough that a single glitch looks like an ampere.
+// Two questions decide whether HFI can work at all on a given motor, and both
+// are answered by the same measurement:
 //
-// Two things make this measurement trustworthy:
-//   * the excitation is a sine, so there is no net force and the carriage does
-//     not run away;
-//   * the response is extracted by synchronous demodulation against the very
-//     phase that generated the PWM, so the noise floor falls with sqrt(N) and
-//     a fraction of one ADC count becomes visible, while a lone glitch cannot
-//     fake a signal.
+//   1. does the injected voltage produce any current? (`iapp: 0` in a log
+//      cannot tell "no current" from "current below one count" - one count is
+//      40 mA - and the raw peak to peak is jumpy enough that a single glitch
+//      looks like an ampere);
+//   2. does the impedance depend on the *direction* of the injected vector?
+//      That difference is the saliency, and it is the only thing HFI tracks. A
+//      motor with no saliency cannot be tracked by HFI no matter how the loop
+//      is tuned, and a coreless linear motor may well have none.
 //
-// What comes out is the impedance of the motor at that frequency: |Z|, R and
-// L, measured through the shunts the HFI itself will use.
+// The excitation is a sine (no net force, the carriage does not run away) and
+// the response is extracted by synchronous demodulation against the very phase
+// that generated the PWM: the noise floor falls with sqrt(N), a fraction of one
+// ADC count becomes visible, and a lone glitch cannot fake a signal.
 
 const sweep_ticks: u32 = 2_000; // 100 ms at 20 kHz, 20 to 100 whole periods
 /// Peak response (in ADC counts) worth handing to HFI: 2 counts is ~80 mA and
@@ -673,21 +674,61 @@ const sweep_ticks: u32 = 2_000; // 100 ms at 20 kHz, 20 to 100 whole periods
 const sweep_min_amp: f32 = 2.0;
 
 const SweepPoint = struct {
-    volts_ab: f32 = 0.0,
+    /// Amplitude of the injected alpha-beta voltage vector (phase voltage).
+    volts: f32 = 0.0,
     hz: f32 = 0.0,
-    amp_a: f32 = 0.0, // peak response of channel A, ADC counts
-    amp_b: f32 = 0.0,
-    phi_a: f32 = 0.0, // how far the current lags the voltage, rad
-    pp_a: u32 = 0, // raw peak to peak, kept to spot glitches
+    /// Direction of that vector in the alpha-beta plane, degrees.
+    deg: f32 = 0.0,
+    // Accumulated demodulator sums for both shunt channels, ADC counts.
+    sum_ca: f32 = 0.0,
+    sum_sa: f32 = 0.0,
+    sum_cb: f32 = 0.0,
+    sum_sb: f32 = 0.0,
+    n: u32 = 0,
+    pp_a: u32 = 0,
     pp_b: u32 = 0,
     misses: u32 = 0,
 
-    fn amp_counts(self: SweepPoint) f32 {
-        return @max(self.amp_a, self.amp_b);
+    fn k(self: SweepPoint) f32 {
+        return if (self.n == 0) 0.0 else 2.0 / @as(f32, @floatFromInt(self.n));
     }
 
-    fn amps_peak(self: SweepPoint) f32 {
-        return count_to_amps(self.amp_a);
+    /// Fundamental amplitude of channel A alone, in ADC counts.
+    fn amp_counts(self: SweepPoint) f32 {
+        return self.k() * @sqrt(self.sum_ca * self.sum_ca + self.sum_sa * self.sum_sa);
+    }
+
+    /// Magnitude of the current *vector*, in amps: i_alpha = i_a and
+    /// i_beta = (i_a + 2 i_b)/sqrt(3), which is what the inverter's voltage
+    /// vector actually drives.
+    fn amps(self: SweepPoint) f32 {
+        const kk = self.k();
+        const ac = kk * self.sum_ca;
+        const as = kk * self.sum_sa;
+        const bc = (ac + 2.0 * kk * self.sum_cb) / @sqrt(3.0);
+        const bs = (as + 2.0 * kk * self.sum_sb) / @sqrt(3.0);
+        return count_to_amps(@sqrt(ac * ac + as * as + bc * bc + bs * bs));
+    }
+
+    /// How far the current lags the voltage, radians.
+    fn phi(self: SweepPoint) f32 {
+        return std.math.atan2(self.sum_sa, self.sum_ca);
+    }
+
+    /// |Z| = V/I in the alpha-beta plane.
+    fn z(self: SweepPoint) f32 {
+        const i = self.amps();
+        return if (i > 1e-6) self.volts / i else 0.0;
+    }
+
+    /// Active and inductive part of that impedance (magnitudes: the shunt may
+    /// be wired either way round and a motor is passive by definition).
+    fn resistance(self: SweepPoint) f32 {
+        return @abs(self.z() * @cos(self.phi()));
+    }
+
+    fn inductance(self: SweepPoint) f32 {
+        return @abs(self.z() * @sin(self.phi())) / (hfi.tau * self.hz);
     }
 };
 
@@ -708,27 +749,24 @@ fn tim1_take_cc4() bool {
     return true;
 }
 
-/// Apply `volts_ab * cos(phase)` line to line and demodulate what comes back.
-/// The third phase stays at 50%, so the counts map straight onto a phase to
-/// phase voltage and the impedance falls out without any convention games.
-fn sweep_point(volts_ab: f32, hz: f32, ticks: u32) SweepPoint {
-    var p = SweepPoint{ .volts_ab = volts_ab, .hz = hz };
-    const centre_a: f32 = @floatFromInt(info.calib_post[0]);
-    const centre_b: f32 = @floatFromInt(info.calib_post[1]);
+/// Apply `volts * cos(phase)` along `deg` in the alpha-beta plane and
+/// demodulate what comes back.
+fn sweep_point(volts: f32, hz: f32, deg: f32, ticks: u32) SweepPoint {
+    var p = SweepPoint{ .volts = volts, .hz = hz, .deg = deg };
+    const centre_a: f32 = current_offset_counts[0];
+    const centre_b: f32 = current_offset_counts[1];
     const dphase = hfi.tau * hz / isr_hz;
+    const ang = deg * std.math.pi / 180.0;
+    const ea = @cos(ang);
+    const eb = @sin(ang);
 
-    var acc_ca: f32 = 0.0;
-    var acc_sa: f32 = 0.0;
-    var acc_cb: f32 = 0.0;
-    var acc_sb: f32 = 0.0;
     var lo_a: u16 = 0xFFFF;
     var hi_a: u16 = 0;
     var lo_b: u16 = 0xFFFF;
     var hi_b: u16 = 0;
-    var n: u32 = 0;
     var phase: f32 = 0.0;
 
-    while (n < ticks) : (n += 1) {
+    while (p.n < ticks) : (p.n += 1) {
         // A single missed timer or ADC event must not throw the whole point
         // away - the demodulator does not care about a few holes - but a run of
         // them means the hardware is not answering at all.
@@ -738,8 +776,13 @@ fn sweep_point(volts_ab: f32, hz: f32, ticks: u32) SweepPoint {
             continue;
         }
         const sc = hfi.sinCos(phase);
-        const swing = 0.5 * volts_ab / vdc * sc.c;
-        set_duty(.{ 0.5 + swing, 0.5 - swing, 0.5 });
+        const v = volts * sc.c;
+        const v_abc = hfi.inv_clarke(.{ v * ea, v * eb });
+        set_duty(.{
+            0.5 + v_abc[0] / vdc,
+            0.5 + v_abc[1] / vdc,
+            0.5 + v_abc[2] / vdc,
+        });
         const ra = adc_read_fast(adc1_base) orelse {
             p.misses += 1;
             if (p.misses > 8) break;
@@ -754,10 +797,10 @@ fn sweep_point(volts_ab: f32, hz: f32, ticks: u32) SweepPoint {
 
         const xa = @as(f32, @floatFromInt(ra)) - centre_a;
         const xb = @as(f32, @floatFromInt(rb)) - centre_b;
-        acc_ca += xa * sc.c;
-        acc_sa += xa * sc.s;
-        acc_cb += xb * sc.c;
-        acc_sb += xb * sc.s;
+        p.sum_ca += xa * sc.c;
+        p.sum_sa += xa * sc.s;
+        p.sum_cb += xb * sc.c;
+        p.sum_sb += xb * sc.s;
         lo_a = @min(lo_a, ra);
         hi_a = @max(hi_a, ra);
         lo_b = @min(lo_b, rb);
@@ -767,69 +810,48 @@ fn sweep_point(volts_ab: f32, hz: f32, ticks: u32) SweepPoint {
 
     p.pp_a = hi_a -| lo_a;
     p.pp_b = hi_b -| lo_b;
-    if (n >= 16) {
-        // x = A cos(phase - phi): the two projections give A/2 cos(phi) and
-        // A/2 sin(phi), so the amplitude and the lag come out directly.
-        const k = 2.0 / @as(f32, @floatFromInt(n));
-        p.amp_a = k * @sqrt(acc_ca * acc_ca + acc_sa * acc_sa);
-        p.amp_b = k * @sqrt(acc_cb * acc_cb + acc_sb * acc_sb);
-        p.phi_a = std.math.atan2(acc_sa, acc_ca);
-    }
     return p;
 }
 
 fn sweep_log(p: SweepPoint) void {
     var buf: [256]u8 = undefined;
+    const mv: u32 = @intFromFloat(@max(p.volts, 0.0) * 1000.0 + 0.5);
+    const hz: u32 = @intFromFloat(p.hz);
+    const deg: u32 = @intFromFloat(@max(p.deg, 0.0) + 0.5);
+
     if (p.misses > 8) {
-        log_line("[sweep] {d} mV @ {d} Hz: ABORTED, timer or ADC stopped answering ({d} misses)\r\n", .{
-            @as(u32, @intFromFloat(@max(p.volts_ab, 0.0) * 1000.0 + 0.5)),
-            @as(u32, @intFromFloat(p.hz)),
-            p.misses,
-        });
+        log_line("[sweep] {d} mV @ {d} Hz: ABORTED, timer or ADC stopped answering ({d} misses)\r\n", .{ mv, hz, p.misses });
         return;
     }
-    const mv: u32 = @intFromFloat(@max(p.volts_ab, 0.0) * 1000.0 + 0.5);
-    const i_pk = p.amps_peak();
-    const i_ma10: i32 = @intFromFloat(i_pk * 10_000.0 + 0.5);
 
+    const i_pk = p.amps();
+    const i_ma10: i32 = @intFromFloat(i_pk * 10_000.0 + 0.5);
     if (i_pk < 1e-3) {
         uart.blast(uart.USART2, std.fmt.bufPrint(&buf,
-            "[sweep] {d} mV @ {d} Hz: ia {d}.{d} mA - no current (pp {d}/{d} miss {d})\r\n",
+            "[sweep] {d} mV @ {d} Hz @ {d} deg: ia {d}.{d} mA - no current (pp {d}/{d} miss {d})\r\n",
             .{
-                mv,
-                @as(u32, @intFromFloat(p.hz)),
+                mv, hz, deg,
                 @divTrunc(i_ma10, 10),
                 @mod(@mod(i_ma10, 10) + 10, 10),
-                p.pp_a,
-                p.pp_b,
-                p.misses,
+                p.pp_a, p.pp_b, p.misses,
             },
         ) catch "", uart_baud);
         return;
     }
 
-    // Z = V/I, and the lag splits it into R and L.
-    const z = p.volts_ab / i_pk;
-    // The shunt may be wired either way round, and a motor is a passive
-    // inductive load by definition: take the magnitudes, they are the physics.
-    const r = @abs(z * @cos(p.phi_a));
-    const x = @abs(z * @sin(p.phi_a));
-    const l_uh: i32 = @intFromFloat(x / (hfi.tau * p.hz) * 1e6);
+    const z10: u32 = @intFromFloat(p.z() * 10.0 + 0.5);
+    const r10: u32 = @intFromFloat(p.resistance() * 10.0 + 0.5);
+    const l_uh: i32 = @intFromFloat(p.inductance() * 1e6);
     uart.blast(uart.USART2, std.fmt.bufPrint(&buf,
-        "[sweep] {d} mV @ {d} Hz: ia {d}.{d} mA |Z| {d}.{d} R {d}.{d} Ohm L {d} uH (pp {d}/{d} miss {d})\r\n",
+        "[sweep] {d} mV @ {d} Hz @ {d} deg: ia {d}.{d} mA |Z| {d}.{d} R {d}.{d} Ohm L {d} uH (pp {d}/{d})\r\n",
         .{
-            mv,
-            @as(u32, @intFromFloat(p.hz)),
+            mv, hz, deg,
             @divTrunc(i_ma10, 10),
             @mod(@mod(i_ma10, 10) + 10, 10),
-            @as(u32, @intFromFloat(z * 10.0 + 0.5)) / 10,
-            @as(u32, @intFromFloat(z * 10.0 + 0.5)) % 10,
-            @as(u32, @intFromFloat(@max(r, 0.0) * 10.0 + 0.5)) / 10,
-            @as(u32, @intFromFloat(@max(r, 0.0) * 10.0 + 0.5)) % 10,
+            z10 / 10, z10 % 10,
+            r10 / 10, r10 % 10,
             @max(l_uh, 0),
-            p.pp_a,
-            p.pp_b,
-            p.misses,
+            p.pp_a, p.pp_b,
         },
     ) catch "", uart_baud);
 }
@@ -840,25 +862,27 @@ fn adc_sweep() void {
     // current four times smaller for the same voltage). 2*500 Hz is still an
     // octave above anything the 100 Hz demodulator filter passes.
     const freqs = [_]f32{ 500.0, 1000.0, 2000.0 };
-    const volts = [_]f32{ 0.5, 1.0, 2.0, 4.0 };
+    // Vector amplitude. 2 V here is 4 V line to line, the most this hardware
+    // has been run at so far.
+    const volts = [_]f32{ 0.25, 0.5, 1.0, 2.0 };
 
     log_line("[sweep] measuring the current path, control interrupt still off\r\n", .{});
     // With the bridge parked at 50% nothing switches: this is the noise floor
     // of the whole chain, and it separates "ADC frozen" from "no current".
-    sweep_log(sweep_point(0.0, 1000.0, sweep_ticks / 2));
+    sweep_log(sweep_point(0.0, 1000.0, 0.0, sweep_ticks / 2));
 
     var pick: ?SweepPoint = null;
     for (freqs) |hz| {
         for (volts) |v| {
-            const p = sweep_point(v, hz, sweep_ticks);
+            const p = sweep_point(v, hz, 0.0, sweep_ticks);
             sweep_log(p);
             if (p.amp_counts() >= sweep_min_amp) {
                 // Least excitation that produces a usable ripple, and at equal
                 // voltage the higher frequency (further from anything the rotor
                 // does, easier for the demodulator).
                 const best = pick;
-                if (best == null or v < best.?.volts_ab or
-                    (v == best.?.volts_ab and hz > best.?.hz)) pick = p;
+                if (best == null or v < best.?.volts or
+                    (v == best.?.volts and hz > best.?.hz)) pick = p;
                 // Visible already: do not push the motor harder.
                 break;
             }
@@ -867,12 +891,47 @@ fn adc_sweep() void {
 
     info.sweep = pick;
     if (pick) |p| {
-        log_line("[sweep] HFI will use {d} mV line to line @ {d} Hz\r\n", .{
-            @as(u32, @intFromFloat(p.volts_ab * 1000.0 + 0.5)),
+        log_line("[sweep] HFI will use {d} mV @ {d} Hz\r\n", .{
+            @as(u32, @intFromFloat(p.volts * 1000.0 + 0.5)),
             @as(u32, @intFromFloat(p.hz)),
         });
+        saliency_scan(p);
     } else {
-        log_line("[sweep] NOTHING visible up to 4 V: the phases carry no current or the shunts do not see it. Do not tune HFI yet.\r\n", .{});
+        log_line("[sweep] NOTHING visible up to 2 V: the phases carry no current or the shunts do not see it. Do not tune HFI yet.\r\n", .{});
+    }
+}
+
+/// The same excitation, rotated through four directions. A salient motor shows
+/// an impedance that depends on the direction; without that dependence there is
+/// nothing for HFI to track, and no amount of tuning will help.
+fn saliency_scan(base: SweepPoint) void {
+    const degs = [_]f32{ 0.0, 45.0, 90.0, 135.0 };
+    var lo: f32 = 1e9;
+    var hi: f32 = 0.0;
+    var sum: f32 = 0.0;
+
+    log_line("[sweep] saliency: rotating the same vector, {d} mV @ {d} Hz\r\n", .{
+        @as(u32, @intFromFloat(base.volts * 1000.0 + 0.5)),
+        @as(u32, @intFromFloat(base.hz)),
+    });
+    for (degs) |d| {
+        const q = sweep_point(base.volts, base.hz, d, sweep_ticks);
+        sweep_log(q);
+        const i = q.amps();
+        lo = @min(lo, i);
+        hi = @max(hi, i);
+        sum += i;
+    }
+    const mean = sum / @as(f32, @floatFromInt(degs.len));
+    if (mean <= 1e-6) return;
+    const spread10: u32 = @intFromFloat((hi - lo) / mean * 1000.0 + 0.5);
+
+    if (spread10 < 20) {
+        log_line("[sweep] saliency {d}.{d}% - the impedance does not care about direction: this motor has nothing for HFI to track\r\n", .{ spread10 / 10, spread10 % 10 });
+    } else if (spread10 < 50) {
+        log_line("[sweep] saliency {d}.{d}% - marginal for HFI, it will be noisy\r\n", .{ spread10 / 10, spread10 % 10 });
+    } else {
+        log_line("[sweep] saliency {d}.{d}% - enough for HFI to lock onto\r\n", .{ spread10 / 10, spread10 % 10 });
     }
 }
 
@@ -940,7 +999,7 @@ fn send_banner() void {
     uart.blast(uart.USART2, std.fmt.bufPrint(&buf,
         \\=== zfoc HFI bring-up ===
         \\pwm arr {d} @ {d} Hz, vdc {d} V, current {d} x {d} uOhm = {d} mA/count
-        \\inject {d} mV line to line @ {d} Hz, demod lpf {d} Hz, pll {d}/{d}
+        \\inject {d} mV (vector) @ {d} Hz, demod lpf {d} Hz, pll {d}/{d}
         \\adc offsets: driver off {d}/{d}, driver on {d}/{d} counts
         \\drv8301: sr1={X} sr2={X}
         \\
@@ -951,7 +1010,7 @@ fn send_banner() void {
         @as(u32, @intFromFloat(current_gain)),
         @as(u32, @intFromFloat(shunt_ohm * 1e6)),
         @as(u32, @intFromFloat(1000.0 * adc_vref / adc_full_scale / (current_gain * shunt_ohm))),
-        @as(u32, @intFromFloat(observer.cfg.inject_volts * 1500.0)),
+        @as(u32, @intFromFloat(observer.cfg.inject_volts * 1000.0)),
         @as(u32, @intFromFloat(observer.cfg.inject_hz)),
         @as(u32, @intFromFloat(observer.cfg.demod_lpf_hz)),
         @as(u32, @intFromFloat(observer.cfg.pll_kp)),
