@@ -340,6 +340,7 @@ pub fn main() !void {
     clocks.delay_ms(50);
     info.calib_post = calibrate_current_offsets() orelse info.calib_pre orelse .{ 0, 0 };
     log_line("[boot] adc offsets (driver on): {d}/{d} counts\r\n", .{ info.calib_post[0], info.calib_post[1] });
+    check_mid_rail(info.calib_post);
 
     // --- current path self test: measure the HF impedance of the motor and
     // pick the injection that actually produces a visible ripple -------------
@@ -536,6 +537,9 @@ const tim1_ccer_both: u32 = 0b0101_0101_0101; // 0x555
 /// GPIOD input data register (nFAULT of the DRV8301 is PD2, open drain,
 /// active low).
 const gpiod_idr: usize = 0x40020C10;
+/// GPIOB output data register: bit 12 is the DRV8301 EN_GATE line.
+const gpiob_odr: usize = 0x40020414;
+const gpiob_engate: u32 = 1 << 12;
 const gpiod_nfault: u32 = 1 << 2;
 
 /// ADC registers that tell whether the injected sequence is set up at all.
@@ -574,6 +578,15 @@ fn duty_count(duty: f32) u16 {
 /// zero-current value while the gate driver is disabled, so this has to be
 /// called again once the driver is enabled and switching (with the phases at
 /// 50% duty, i.e. zero volts, so no current flows).
+/// The shunt amplifiers sit at VREF/2 once the gate driver is enabled. If they
+/// read anything else the analog side of the DRV8301 is not powered, and no
+/// amount of modulation will produce current - say so instead of leaving it to
+/// be decoded from a number.
+fn check_mid_rail(counts: [2]u16) void {
+    if (counts[0] > 1800 and counts[0] < 2300 and counts[1] > 1800 and counts[1] < 2300) return;
+    log_line("[boot] WARNING: shunt amplifiers not at mid-rail ({d}/{d}, expected ~2048): the DRV8301 analog supply is missing, check VM\r\n", .{ counts[0], counts[1] });
+}
+
 fn calibrate_current_offsets() ?[2]u16 {
     const samples = 512;
     var sum: [2]u32 = .{ 0, 0 };
@@ -685,6 +698,8 @@ const SweepPoint = struct {
     sum_cb: f32 = 0.0,
     sum_sb: f32 = 0.0,
     n: u32 = 0,
+    lo_a: u16 = 0,
+    hi_a: u16 = 0,
     pp_a: u32 = 0,
     pp_b: u32 = 0,
     misses: u32 = 0,
@@ -808,6 +823,8 @@ fn sweep_point(volts: f32, hz: f32, deg: f32, ticks: u32) SweepPoint {
     }
     set_duty(.{ 0.5, 0.5, 0.5 });
 
+    p.lo_a = lo_a;
+    p.hi_a = hi_a;
     p.pp_a = hi_a -| lo_a;
     p.pp_b = hi_b -| lo_b;
     return p;
@@ -828,12 +845,12 @@ fn sweep_log(p: SweepPoint) void {
     const i_ma10: i32 = @intFromFloat(i_pk * 10_000.0 + 0.5);
     if (i_pk < 1e-3) {
         uart.blast(uart.USART2, std.fmt.bufPrint(&buf,
-            "[sweep] {d} mV @ {d} Hz @ {d} deg: ia {d}.{d} mA - no current (pp {d}/{d} miss {d})\r\n",
+            "[sweep] {d} mV @ {d} Hz @ {d} deg: ia {d}.{d} mA - no current (n {d} ra {d}..{d} pp {d}/{d} miss {d})\r\n",
             .{
                 mv, hz, deg,
                 @divTrunc(i_ma10, 10),
                 @mod(@mod(i_ma10, 10) + 10, 10),
-                p.pp_a, p.pp_b, p.misses,
+                p.n, p.lo_a, p.hi_a, p.pp_a, p.pp_b, p.misses,
             },
         ) catch "", uart_baud);
         return;
@@ -843,7 +860,7 @@ fn sweep_log(p: SweepPoint) void {
     const r10: u32 = @intFromFloat(p.resistance() * 10.0 + 0.5);
     const l_uh: i32 = @intFromFloat(p.inductance() * 1e6);
     uart.blast(uart.USART2, std.fmt.bufPrint(&buf,
-        "[sweep] {d} mV @ {d} Hz @ {d} deg: ia {d}.{d} mA |Z| {d}.{d} R {d}.{d} Ohm L {d} uH (pp {d}/{d})\r\n",
+        "[sweep] {d} mV @ {d} Hz @ {d} deg: ia {d}.{d} mA |Z| {d}.{d} R {d}.{d} Ohm L {d} uH (n {d} ra {d}..{d})\r\n",
         .{
             mv, hz, deg,
             @divTrunc(i_ma10, 10),
@@ -851,9 +868,80 @@ fn sweep_log(p: SweepPoint) void {
             z10 / 10, z10 % 10,
             r10 / 10, r10 % 10,
             @max(l_uh, 0),
-            p.pp_a, p.pp_b,
+            p.n, p.lo_a, p.hi_a,
         },
     ) catch "", uart_baud);
+}
+
+/// Hold a constant vector and average the raw counts of one ADC channel. The
+/// first half of the window is thrown away so the current can settle.
+fn dc_mean(duties: hfi.vec3, adc_base: usize, ticks: u32) f32 {
+    set_duty(duties);
+    var sum: f32 = 0.0;
+    var n: u32 = 0;
+    var i: u32 = 0;
+    while (i < ticks) : (i += 1) {
+        if (!tim1_take_cc4()) continue;
+        const raw = adc_read_fast(adc_base) orelse continue;
+        if (i < ticks / 2) continue;
+        sum += @as(f32, @floatFromInt(raw));
+        n += 1;
+    }
+    return if (n == 0) 0.0 else sum / @as(f32, @floatFromInt(n));
+}
+
+const DcAxis = struct {
+    /// |Z| of the loop that this axis drives, ohms (0 = no current at all).
+    z: f32 = 0.0,
+    /// Current that flowed, amps.
+    amps: f32 = 0.0,
+};
+
+/// One direction, first +then- the voltage, and the mean of the raw counts for
+/// each. No demodulator, no frequency, no phase: if the average does not move
+/// here, the loop really is open. 20 ms of measurement per polarity keeps the
+/// carriage from running anywhere.
+///
+/// The two axes drive different pairs of phases: alpha drives A against B and C
+/// and shows up on channel A, beta drives B against C and shows up on channel B
+/// (as 0.866 of the beta current, from the inverse Clarke transform). So the two
+/// results together say *which* lead is not connected, not just "nothing works".
+fn dc_axis(volts: f32, axis: hfi.vec2, adc_base: usize, gain: f32) DcAxis {
+    const ticks: u32 = 800;
+    const up = hfi.inv_clarke(.{ axis[0] * volts, axis[1] * volts });
+    const dn = hfi.inv_clarke(.{ -axis[0] * volts, -axis[1] * volts });
+    const p = dc_mean(.{ 0.5 + up[0] / vdc, 0.5 + up[1] / vdc, 0.5 + up[2] / vdc }, adc_base, ticks);
+    const m = dc_mean(.{ 0.5 + dn[0] / vdc, 0.5 + dn[1] / vdc, 0.5 + dn[2] / vdc }, adc_base, ticks);
+    set_duty(.{ 0.5, 0.5, 0.5 });
+
+    // +V then -V: the current swings by 2*I, so half the count difference is the
+    // amplitude of the current that actually flowed.
+    const amps = count_to_amps(@abs(p - m) * 0.5) / gain;
+    return .{
+        .z = if (amps > 1e-3) volts / amps else 0.0,
+        .amps = amps,
+    };
+}
+
+fn dc_test(volts: f32) void {
+    const mv: u32 = @intFromFloat(volts * 1000.0 + 0.5);
+    const a = dc_axis(volts, .{ 1.0, 0.0 }, adc1_base, 1.0);
+    const b = dc_axis(volts, .{ 0.0, 1.0 }, adc2_base, @sqrt(3.0) / 2.0);
+    const a_ma = milli(a.amps);
+    const b_ma = milli(b.amps);
+
+    if (a_ma < 20) {
+        log_line("[sweep] dc alpha {d} mV: {d} mA - OPEN: A against B and C carries no current\r\n", .{ mv, a_ma });
+    } else {
+        const z10: u32 = @intFromFloat(a.z * 10.0 + 0.5);
+        log_line("[sweep] dc alpha {d} mV: {d} mA => R ~ {d}.{d} Ohm, A<->(B,C) is closed\r\n", .{ mv, a_ma, z10 / 10, z10 % 10 });
+    }
+    if (b_ma < 20) {
+        log_line("[sweep] dc beta {d} mV: {d} mA - OPEN: B against C carries no current\r\n", .{ mv, b_ma });
+    } else {
+        const z10: u32 = @intFromFloat(b.z * 10.0 + 0.5);
+        log_line("[sweep] dc beta {d} mV: {d} mA => R ~ {d}.{d} Ohm, B<->C is closed\r\n", .{ mv, b_ma, z10 / 10, z10 % 10 });
+    }
 }
 
 fn adc_sweep() void {
@@ -897,7 +985,10 @@ fn adc_sweep() void {
         });
         saliency_scan(p);
     } else {
-        log_line("[sweep] NOTHING visible up to 2 V: the phases carry no current or the shunts do not see it. Do not tune HFI yet.\r\n", .{});
+        log_line("[sweep] NOTHING visible up to 2 V with a sine; checking with plain DC\r\n", .{});
+        dc_test(0.5);
+        dc_test(1.0);
+        log_line("[sweep] if the DC step also shows nothing, the current path is open (motor, DC link, gate enable) - not a tuning problem.\r\n", .{});
     }
 }
 
@@ -945,7 +1036,7 @@ fn send_state() void {
 
     uart.blast(uart.USART2, std.fmt.bufPrint(&buf,
         \\state: tim1 cr1={X} ccer={X} bdtr={X} cnt={d}->{d} arr={d}
-        \\state: adc1 cr2={X} jsqr={X} | adc2 cr2={X} jsqr={X}
+        \\state: adc1 cr2={X} jsqr={X} | adc2 cr2={X} jsqr={X} | en_gate {d}
         \\
     , .{
         mem_ld(tim1_base + tim1_cr1),
@@ -958,6 +1049,7 @@ fn send_state() void {
         mem_ld(adc1_base + adc_jsqr),
         mem_ld(adc2_base + adc_cr2),
         mem_ld(adc2_base + adc_jsqr),
+        if (mem_ld(gpiob_odr) & gpiob_engate != 0) @as(u32, 1) else @as(u32, 0),
     }) catch "", uart_baud);
 }
 
