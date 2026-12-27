@@ -370,6 +370,16 @@ pub fn main() !void {
     // --- telemetry loop ----------------------------------------------------
     var seen: u32 = 0;
     var idle: u32 = 0;
+
+    // HFI self test: the first few hundred frames after the interrupt is
+    // enabled say whether the observer holds an angle at all, which otherwise
+    // needs somebody watching a carriage that is not supposed to move.
+    var st_n: u32 = 0;
+    var st_first: u32 = 0;
+    var st_spread: u32 = 0;
+    var st_err_max: i32 = 0;
+    var st_hf_sum: u64 = 0;
+    var st_done = false;
     while (true) {
         const frame = @atomicLoad(u32, &telemetry.frame, .acquire);
         if (frame == seen) {
@@ -387,6 +397,31 @@ pub fn main() !void {
         idle = 0;
 
         if (seen % banner_period == 0) send_banner();
+
+        if (!st_done) {
+            const d10 = @atomicLoad(u32, &telemetry.angle_deg10, .monotonic) % 3600;
+            const e = @atomicLoad(i32, &telemetry.err_milli, .monotonic);
+            if (st_n == 0) st_first = d10;
+            // angular distance from the first sample, shortest way round
+            const diff = (d10 + 3600 - st_first) % 3600;
+            st_spread = @max(st_spread, @min(diff, 3600 - diff));
+            st_err_max = @max(st_err_max, if (e < 0) -e else e);
+            st_hf_sum += @atomicLoad(u32, &telemetry.hf_ma, .monotonic);
+            st_n += 1;
+            if (st_n >= 400) {
+                st_done = true;
+                const hf_avg: u32 = @intCast(st_hf_sum / st_n);
+                const at = @atomicLoad(u32, &telemetry.angle_deg10, .monotonic) % 3600;
+                if (hf_avg < 5) {
+                    log_line("[hfi] {d} frames: carrier only {d} mA - the injection is not reaching the shunts\r\n", .{ st_n, hf_avg });
+                } else if (st_spread > 900) {
+                    log_line("[hfi] {d} frames: pos wandered {d}.{d} deg, carrier {d} mA - not locked. Try a slower pll or another saliency_sign\r\n", .{ st_n, st_spread / 10, st_spread % 10, hf_avg });
+                } else {
+                    log_line("[hfi] {d} frames: pos holds {d}.{d} deg within {d}.{d} deg, carrier {d} mA - tracking\r\n", .{ st_n, at / 10, at % 10, st_spread / 10, st_spread % 10, hf_avg });
+                }
+                if (st_err_max > 0) log_line("[hfi] err stayed within {d} m\r\n", .{st_err_max});
+            }
+        }
 
         const deg10 = @atomicLoad(u32, &telemetry.angle_deg10, .monotonic) % 3600;
         const err = @atomicLoad(i32, &telemetry.err_milli, .monotonic);
@@ -1073,18 +1108,32 @@ fn iv_fit(pts: []const IvPoint) IvFit {
     if (pts.len < 2) return .{};
     const top = pts[pts.len - 1];
     if (top.amps <= 0.0) return .{};
-    // the highest point that is at most half the top current
-    var lo = pts[0];
-    for (pts[0 .. pts.len - 1]) |p| {
-        if (p.amps <= top.amps * 0.5) lo = p;
+
+    // Only the points well above the knee: a least squares line through the
+    // sub-count readings below it would tilt the fit and invent a slope that
+    // the winding does not have.
+    var n: f32 = 0;
+    var sx: f32 = 0;
+    var sy: f32 = 0;
+    var sxx: f32 = 0;
+    var sxy: f32 = 0;
+    for (pts) |p| {
+        if (p.amps < top.amps * 0.3) continue;
+        n += 1;
+        sx += p.v;
+        sy += p.amps;
+        sxx += p.v * p.v;
+        sxy += p.v * p.amps;
     }
-    const di = top.amps - lo.amps;
-    const dv = top.v - lo.v;
-    if (di <= 0.0 or dv <= 0.0) return .{ .v_top = top.v, .amps_top = top.amps };
-    const r = dv / di;
+    if (n < 2) return .{ .v_top = top.v, .amps_top = top.amps };
+    const denom = n * sxx - sx * sx;
+    if (@abs(denom) < 1e-9) return .{ .v_top = top.v, .amps_top = top.amps };
+    const slope = (n * sxy - sx * sy) / denom; // A/V
+    const intercept = (sy - slope * sx) / n; // A at V = 0
+    if (slope <= 0.0) return .{ .v_top = top.v, .amps_top = top.amps };
     return .{
-        .vth = @max(0.0, top.v - top.amps * r),
-        .r = r,
+        .vth = @max(0.0, -intercept / slope),
+        .r = 1.0 / slope,
         .v_top = top.v,
         .amps_top = top.amps,
     };
@@ -1099,9 +1148,9 @@ fn iv_print(name: []const u8, fit: IvFit) void {
     const r100: u32 = @intFromFloat(fit.r * 100.0 + 0.5);
     const ma: u32 = @intCast(@max(milli(fit.amps_top), 0));
     if (fit.vth < 0.3) {
-        log_line("[sweep] iv {s}: conducts from zero, slope {d}.{d:0>2} Ohm ({d} mA at {d} mV) - the bridge is switching\r\n", .{ name, r100 / 100, r100 % 100, ma, @as(u32, @intFromFloat(fit.v_top * 1000.0 + 0.5)) });
+        log_line("[sweep] iv {s}: linear from zero, {d}.{d:0>2} Ohm ({d} mA at {d} mV)\r\n", .{ name, r100 / 100, r100 % 100, ma, @as(u32, @intFromFloat(fit.v_top * 1000.0 + 0.5)) });
     } else {
-        log_line("[sweep] iv {s}: dead zone {d}.{d:0>2} V, then {d}.{d:0>2} Ohm ({d} mA at {d} mV)\r\n", .{ name, vt100 / 100, vt100 % 100, r100 / 100, r100 % 100, ma, @as(u32, @intFromFloat(fit.v_top * 1000.0 + 0.5)) });
+        log_line("[sweep] iv {s}: starts {d}.{d:0>2} V above zero, then {d}.{d:0>2} Ohm ({d} mA at {d} mV)\r\n", .{ name, vt100 / 100, vt100 % 100, r100 / 100, r100 % 100, ma, @as(u32, @intFromFloat(fit.v_top * 1000.0 + 0.5)) });
     }
 }
 
@@ -1142,7 +1191,7 @@ fn iv_scan() IvFit {
     iv_print("alpha", fa);
     iv_print("beta", fb);
     if (@max(fa.vth, fb.vth) > 0.3) {
-        log_line("[sweep] a dead zone means junctions in the path, not switching FETs: the bridge conducts through body diodes.\r\n", .{});
+        log_line("[sweep] I(V) does not start at zero: something in the path needs a volt before it conducts. The sine below is sized to clear it.\r\n", .{});
     }
     return if (fa.amps_top >= fb.amps_top) fa else fb;
 }
@@ -1243,6 +1292,22 @@ fn adc_sweep() void {
             @as(u32, @intFromFloat(p.volts * 1000.0 + 0.5)),
             @as(u32, @intFromFloat(p.hz)),
         });
+        const carrier_ma = milli(p.amps());
+        if (carrier_ma > 700) {
+            log_line("[sweep] WARNING: {d} mA of continuous carrier is a lot of heat in this winding; it is sized to clear the knee, not to run for hours\r\n", .{carrier_ma});
+        }
+        // 2 A of carrier is 8 W of copper loss in a hand wound coil. The
+        // sweep has to climb high to clear the knee, but once the injection is
+        // running the amplitude can usually come back down a long way.
+        const trimmed = refine_injection(p);
+        if (trimmed.volts < p.volts) {
+            log_line("[sweep] carrier backed off to {d} mV (pp {d} counts, was {d} mV)\r\n", .{
+                @as(u32, @intFromFloat(trimmed.volts * 1000.0 + 0.5)),
+                trimmed.pp_a,
+                @as(u32, @intFromFloat(p.volts * 1000.0 + 0.5)),
+            });
+            info.sweep = trimmed;
+        }
         saliency_scan(p);
     } else {
         log_line("[sweep] a sine still shows nothing although DC current flows: the carrier is too small to demodulate at any of these frequencies.\r\n", .{});
@@ -1252,6 +1317,22 @@ fn adc_sweep() void {
 /// The same excitation, rotated through four directions. A salient motor shows
 /// an impedance that depends on the direction; without that dependence there is
 /// nothing for HFI to track, and no amount of tuning will help.
+/// Step the amplitude down while the demodulated signal stays comfortable, and
+/// keep the last point that did. Halving is too coarse with a knee in the way,
+/// so the steps are 25% each.
+fn refine_injection(base: SweepPoint) SweepPoint {
+    var best = base;
+    var v = base.volts;
+    for (0..3) |_| {
+        v *= 0.75;
+        if (v < 0.2) break;
+        const p = sweep_point(v, base.hz, base.deg, sweep_ticks);
+        if (p.amp_counts() < 8.0) break;
+        best = p;
+    }
+    return best;
+}
+
 fn saliency_scan(base: SweepPoint) void {
     const degs = [_]f32{ 0.0, 45.0, 90.0, 135.0 };
     var lo: f32 = 1e9;
