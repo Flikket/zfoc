@@ -115,6 +115,13 @@ const telemetry = struct {
     var raw_a: u32 = 0;
     var raw_b: u32 = 0;
     var ccr_a: u32 = 0;
+    /// Peak to peak of CCR1 over one telemetry block. `ccr` alone is sampled at
+    /// exactly the same point of the injection period every time (the block
+    /// length is an exact multiple of the injection period), so a working
+    /// modulation can look perfectly constant in the frame. The swing cannot.
+    var ccr_pp: u32 = 0;
+    /// DRV8301 nFAULT pin (PD2): 1 = high = no fault, 0 = asserted.
+    var nfault: u32 = 0;
     /// ADC conversions that timed out since reset.
     var adc_misses: u32 = 0;
 };
@@ -126,6 +133,9 @@ const isr_diag = struct {
     var raw_a: u16 = 0;
     var raw_b: u16 = 0;
     var ccr_a: u16 = 0;
+    var ccr_min: u16 = 0xFFFF;
+    var ccr_max: u16 = 0;
+    var nfault: u32 = 1;
     var adc_misses: u32 = 0;
 };
 
@@ -349,10 +359,12 @@ pub fn main() !void {
         const raw_a = @atomicLoad(u32, &telemetry.raw_a, .monotonic);
         const raw_b = @atomicLoad(u32, &telemetry.raw_b, .monotonic);
         const ccr = @atomicLoad(u32, &telemetry.ccr_a, .monotonic);
+        const ccr_pp = @atomicLoad(u32, &telemetry.ccr_pp, .monotonic);
+        const nfault = @atomicLoad(u32, &telemetry.nfault, .monotonic);
         const misses = @atomicLoad(u32, &telemetry.adc_misses, .monotonic);
 
-        log_line("pos: {d}.{d} err: {d} hf: {d} ia: {d} iapp: {d} ib: {d} ibpp: {d} ra: {d} rb: {d} ccr: {d} miss: {d}\r\n", .{
-            deg10 / 10, deg10 % 10, err, hf_ma, ia_ma, ia_pp, ib_ma, ib_pp, raw_a, raw_b, ccr, misses,
+        log_line("pos: {d}.{d} err: {d} hf: {d} ia: {d} iapp: {d} ib: {d} ibpp: {d} ra: {d} rb: {d} ccr: {d} cpp: {d} nf: {d} miss: {d}\r\n", .{
+            deg10 / 10, deg10 % 10, err, hf_ma, ia_ma, ia_pp, ib_ma, ib_pp, raw_a, raw_b, ccr, ccr_pp, nfault, misses,
         });
     }
 }
@@ -366,6 +378,7 @@ pub fn tim1cc_handler() void {
     cm.TIM1.SR.CC4IF = 0;
 
     isr_ticks +%= 1;
+    isr_diag.nfault = if (mem_ld(gpiod_idr) & gpiod_nfault != 0) 1 else 0;
 
     // Never block in here: a dead ADC (wrong trigger, clock, ...) must not
     // freeze the firmware, otherwise nothing at all reaches the UART.
@@ -410,7 +423,15 @@ fn publish_telemetry() void {
     @atomicStore(u32, &telemetry.raw_a, isr_diag.raw_a, .monotonic);
     @atomicStore(u32, &telemetry.raw_b, isr_diag.raw_b, .monotonic);
     @atomicStore(u32, &telemetry.ccr_a, isr_diag.ccr_a, .monotonic);
+    const ccr_pp = if (isr_diag.ccr_max > isr_diag.ccr_min)
+        isr_diag.ccr_max - isr_diag.ccr_min
+    else
+        0;
+    @atomicStore(u32, &telemetry.ccr_pp, ccr_pp, .monotonic);
+    @atomicStore(u32, &telemetry.nfault, isr_diag.nfault, .monotonic);
     @atomicStore(u32, &telemetry.adc_misses, isr_diag.adc_misses, .monotonic);
+    isr_diag.ccr_min = 0xFFFF;
+    isr_diag.ccr_max = 0;
     block.started = false;
     _ = @atomicRmw(u32, &telemetry.frame, .Add, 1, .release);
 }
@@ -438,9 +459,26 @@ fn adc_to_amps(count: u16, offset_v: f32) f32 {
 
 /// TIM1 compare registers, written through volatile pointers.
 const tim1_base: usize = 0x40010000;
+const tim1_cr1: usize = 0x00;
+const tim1_ccer: usize = 0x20;
+const tim1_cnt: usize = 0x24;
 const tim1_ccr1: usize = 0x34;
 const tim1_ccr2: usize = 0x38;
 const tim1_ccr3: usize = 0x3C;
+const tim1_bdtr: usize = 0x44;
+/// CC1E|CC1NE|CC2E|CC2NE|CC3E|CC3NE: both transistors of all three half
+/// bridges are driven by the timer (the DRV8301 does not complement for us).
+const tim1_ccer_both: u32 = 0b01_0101_0101;
+
+/// GPIOD input data register (nFAULT of the DRV8301 is PD2, open drain,
+/// active low).
+const gpiod_idr: usize = 0x40020C10;
+const gpiod_nfault: u32 = 1 << 2;
+
+/// ADC registers that tell whether the injected sequence is set up at all.
+const adc_cr2: usize = 0x08;
+const adc_jsqr: usize = 0x38;
+
 
 fn set_duty(duties: hfi.vec3) void {
     const a = duty_count(duties[0]);
@@ -450,6 +488,8 @@ fn set_duty(duties: hfi.vec3) void {
     mem_st(tim1_base + tim1_ccr2, b);
     mem_st(tim1_base + tim1_ccr3, c);
     isr_diag.ccr_a = a;
+    isr_diag.ccr_min = @min(isr_diag.ccr_min, a);
+    isr_diag.ccr_max = @max(isr_diag.ccr_max, a);
 }
 
 fn duty_count(duty: f32) u16 {
@@ -538,6 +578,64 @@ fn log_line(comptime fmt: []const u8, args: anytype) void {
     }
 }
 
+/// Dump the hardware state that decides whether any current *can* flow: is the
+/// timer counting, is the bridge actually enabled (MOE plus both outputs of
+/// every half bridge), is the injected ADC sequence what we think it is.
+fn send_state() void {
+    var buf: [256]u8 = undefined;
+    const cnt1 = mem_ld(tim1_base + tim1_cnt);
+    const cnt2 = mem_ld(tim1_base + tim1_cnt);
+
+    uart.blast(uart.USART2, std.fmt.bufPrint(&buf,
+        \\state: tim1 cr1={X} ccer={X} bdtr={X} cnt={d}->{d} arr={d}
+        \\state: adc1 cr2={X} jsqr={X} | adc2 cr2={X} jsqr={X}
+        \\
+    , .{
+        mem_ld(tim1_base + tim1_cr1),
+        mem_ld(tim1_base + tim1_ccer),
+        mem_ld(tim1_base + tim1_bdtr),
+        cnt1,
+        cnt2,
+        pwm_arr,
+        mem_ld(adc1_base + adc_cr2),
+        mem_ld(adc1_base + adc_jsqr),
+        mem_ld(adc2_base + adc_cr2),
+        mem_ld(adc2_base + adc_jsqr),
+    }) catch "", uart_baud);
+}
+
+/// Status registers of the gate driver, decoded. Bit 15 of the response word is
+/// the frame fault bit: when it is set the chip did not understand the frame
+/// and the rest of the word is zero, which must not be mistaken for "healthy".
+fn send_driver_state() void {
+    var buf: [256]u8 = undefined;
+    const sr1 = drv8301_cmd.transmit(0b1_0000_00000000001) orelse 0xDEAD;
+    const sr2 = drv8301_cmd.transmit(0b1_0001_00000000010) orelse 0xDEAD;
+    const nf = @atomicLoad(u32, &telemetry.nfault, .monotonic);
+
+    uart.blast(uart.USART2, std.fmt.bufPrint(&buf,
+        "drv: nfault {d} sr1 {X} (frame {d} fault {d} gvdd_uv {d} pvdd_uv {d} otsd {d} otw {d} oc {X}) sr2 {X}\r\n",
+        .{
+            nf,                                                                sr1,
+            (sr1 >> 15) & 1,                                                   (sr1 >> 10) & 1,
+            (sr1 >> 9) & 1,                                                    (sr1 >> 8) & 1,
+            (sr1 >> 7) & 1,                                                    (sr1 >> 6) & 1,
+            sr1 & 0b11_1111,                                                   sr2,
+        },
+    ) catch "", uart_baud);
+}
+
+/// The two facts together pin down "there is no current": the bridge is
+/// modulated (CCR swings) but the shunts see nothing. Say it out loud, a
+/// silently zero HF current is the most confusing failure of the whole setup.
+fn send_current_hint() void {
+    const ccr_pp = @atomicLoad(u32, &telemetry.ccr_pp, .monotonic);
+    const ia_pp = @atomicLoad(u32, &telemetry.ia_pp, .monotonic);
+    const ib_pp = @atomicLoad(u32, &telemetry.ib_pp, .monotonic);
+    if (ccr_pp > 4 and ia_pp < 80 and ib_pp < 80)
+        log_line("[warn] ccr swings {d} counts but iapp {d} / ibpp {d} mA: no current in the phases\r\n", .{ ccr_pp, ia_pp, ib_pp });
+}
+
 fn send_banner() void {
     var buf: [256]u8 = undefined;
     const pre = info.calib_pre orelse .{ 0, 0 };
@@ -567,6 +665,10 @@ fn send_banner() void {
         info.drv_sr1,
         info.drv_sr2,
     }) catch "", uart_baud);
+
+    send_state();
+    send_driver_state();
+    send_current_hint();
 }
 
 // ---------------------------------------------------------------------------
@@ -686,9 +788,15 @@ fn adv_tim_init(tim: type, psc: u16, arr: u16) void {
     tim.CCMR1_Output.OC2PE = 1;
     tim.CCMR2_Output.OC3PE = 1;
     tim.CCMR2_Output.OC4PE = 1;
-    tim.CCER.CC1E = 1;
-    tim.CCER.CC2E = 1;
-    tim.CCER.CC3E = 1;
+    // Both outputs of every half bridge: CCxE (high side) and CCxNE (low
+    // side). The DRV8301 runs in 6-PWM mode (control register 1, D3 = 0), so
+    // it does not generate the complementary signal itself: with CCxNE left
+    // at zero the low side never turns on, no current can flow through the
+    // motor (only the body diodes could conduct, which needs ~0.7 V per
+    // phase, far above the 0.5 V injection) and the current sense amplifiers
+    // just sit at their zero point. Write the whole register at once instead
+    // of ORing bits into a non-volatile map.
+    mem_st(tim1_base + tim1_ccer, tim1_ccer_both); // CC1E|CC1NE|CC2E|CC2NE|CC3E|CC3NE
 
     tim.CNT.CNT = 0;
     tim.PSC.PSC = psc;

@@ -228,6 +228,13 @@ pub const Config = struct {
     pll_kp: f32 = 250.0,
     pll_ki: f32 = 12_000.0,
 
+    /// Demodulated carrier amplitude below which the position is considered
+    /// unknown (typically 100x less than a healthy ripple). Without this a
+    /// pure integrator never forgets: one burst of noise - a supply restart,
+    /// a shorted phase, the driver waking up - winds it up and `theta` then
+    /// creeps along forever with err = 0 and no carrier at all.
+    min_mag: f32 = 5e-3,
+
     /// Clamp of the estimated electrical speed [rad/s].
     max_omega: f32 = tau * 500.0,
 
@@ -314,23 +321,31 @@ pub const Observer = struct {
         //    the normaliser removes the injection amplitude/frequency and the
         //    current sensor gain from the loop gain.
         self.mag = @abs(self.demod_d);
-        self.err = if (self.mag > 1e-6)
+        const tracked = self.mag >= cfg.min_mag;
+        self.err = if (tracked)
             std.math.clamp(cfg.saliency_sign * self.demod_q / self.demod_d, -1.0, 1.0)
         else
             0.0;
 
-        // 5) tracking PLL (type 2): err -> speed -> angle
-        self.integral = std.math.clamp(
-            self.integral + cfg.pll_ki * self.err * dt,
-            -cfg.max_omega,
-            cfg.max_omega,
-        );
-        self.omega = std.math.clamp(
-            cfg.pll_kp * self.err + self.integral,
-            -cfg.max_omega,
-            cfg.max_omega,
-        );
-        self.theta = wrapTau(self.theta + self.omega * dt);
+        // 5) tracking PLL (type 2): err -> speed -> angle. With no carrier
+        //    there is no information at all, so hold the angle and clear the
+        //    integrator instead of integrating noise.
+        if (tracked) {
+            self.integral = std.math.clamp(
+                self.integral + cfg.pll_ki * self.err * dt,
+                -cfg.max_omega,
+                cfg.max_omega,
+            );
+            self.omega = std.math.clamp(
+                cfg.pll_kp * self.err + self.integral,
+                -cfg.max_omega,
+                cfg.max_omega,
+            );
+            self.theta = wrapTau(self.theta + self.omega * dt);
+        } else {
+            self.integral = 0.0;
+            self.omega = 0.0;
+        }
 
         // 6) inject along the estimated d-axis
         return inv_clarke(invParkST(.{ cfg.inject_volts * c_h, 0.0 }, st, ct));
@@ -498,4 +513,24 @@ test "svpwm stays in the linear range and is centred" {
     const sat = svpwm(.{ 100.0, -100.0, 0.0 }, 20.0);
     try std.testing.expectApproxEqAbs(1.0, sat[0], 1e-5);
     try std.testing.expectApproxEqAbs(0.0, @min(sat[1], sat[2]), 1e-5);
+}
+
+test "a wound up integrator does not creep along when the carrier disappears" {
+    // This is what the second serial log showed: a power supply restart put a
+    // short burst of nonsense into the current sensors, the PLL integral
+    // saturates, and afterwards - with err = 0 and hf = 0 - the reported
+    // position kept walking (67, 137, 207, ... degrees) because a type 2 loop
+    // has no way to forget.
+    var obs = Observer.init(.{ .sample_hz = 20_000.0 });
+    obs.integral = 3.0;
+    obs.omega = 3.0;
+    const held = obs.theta;
+
+    var i: u32 = 0;
+    while (i < 4_000) : (i += 1) _ = obs.step(0.0, 0.0);
+
+    try std.testing.expectEqual(@as(f32, 0.0), obs.integral);
+    try std.testing.expectEqual(@as(f32, 0.0), obs.omega);
+    try std.testing.expectEqual(held, obs.theta);
+    try std.testing.expectEqual(@as(f32, 0.0), obs.err);
 }
