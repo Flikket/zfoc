@@ -380,6 +380,7 @@ pub fn main() !void {
     var st_err_max: i32 = 0;
     var st_hf_sum: u64 = 0;
     var st_done = false;
+    const st_half: u32 = 1000; // frames before the verdict is taken seriously
     while (true) {
         const frame = @atomicLoad(u32, &telemetry.frame, .acquire);
         if (frame == seen) {
@@ -401,25 +402,30 @@ pub fn main() !void {
         if (!st_done) {
             const d10 = @atomicLoad(u32, &telemetry.angle_deg10, .monotonic) % 3600;
             const e = @atomicLoad(i32, &telemetry.err_milli, .monotonic);
-            if (st_n == 0) st_first = d10;
-            // angular distance from the first sample, shortest way round
-            const diff = (d10 + 3600 - st_first) % 3600;
-            st_spread = @max(st_spread, @min(diff, 3600 - diff));
-            st_err_max = @max(st_err_max, if (e < 0) -e else e);
+            // The PLL needs time to pull in, so the first half of the window is
+            // counted but not judged: a lock that has settled is a lock that
+            // stays put afterwards.
+            if (st_n == st_half) st_first = d10;
+            if (st_n >= st_half) {
+                // angular distance from the first sample, shortest way round
+                const diff = (d10 + 3600 - st_first) % 3600;
+                st_spread = @max(st_spread, @min(diff, 3600 - diff));
+                st_err_max = @max(st_err_max, if (e < 0) -e else e);
+            }
             st_hf_sum += @atomicLoad(u32, &telemetry.hf_ma, .monotonic);
             st_n += 1;
-            if (st_n >= 400) {
+            if (st_n >= st_half * 2) {
                 st_done = true;
                 const hf_avg: u32 = @intCast(st_hf_sum / st_n);
                 const at = @atomicLoad(u32, &telemetry.angle_deg10, .monotonic) % 3600;
                 if (hf_avg < 5) {
                     log_line("[hfi] {d} frames: carrier only {d} mA - the injection is not reaching the shunts\r\n", .{ st_n, hf_avg });
                 } else if (st_spread > 900) {
-                    log_line("[hfi] {d} frames: pos wandered {d}.{d} deg, carrier {d} mA - not locked. Try a slower pll or another saliency_sign\r\n", .{ st_n, st_spread / 10, st_spread % 10, hf_avg });
+                    log_line("[hfi] {d} frames: pos wandered {d}.{d} deg in the second half, carrier {d} mA - not locked. Try a slower pll or another saliency_sign\r\n", .{ st_n, st_spread / 10, st_spread % 10, hf_avg });
                 } else {
-                    log_line("[hfi] {d} frames: pos holds {d}.{d} deg within {d}.{d} deg, carrier {d} mA - tracking\r\n", .{ st_n, at / 10, at % 10, st_spread / 10, st_spread % 10, hf_avg });
+                    log_line("[hfi] {d} frames: pos holds {d}.{d} deg within {d}.{d} deg, carrier {d} mA - tracking. Move the carriage by hand: pos must follow it\r\n", .{ st_n, at / 10, at % 10, st_spread / 10, st_spread % 10, hf_avg });
                 }
-                if (st_err_max > 0) log_line("[hfi] err stayed within {d} m\r\n", .{st_err_max});
+                log_line("[hfi] err peaked at {d} (ratio, milli)\r\n", .{st_err_max});
             }
         }
 
@@ -760,7 +766,7 @@ fn log_line(comptime fmt: []const u8, args: anytype) void {
 const sweep_ticks: u32 = 2_000; // 100 ms at 20 kHz, 20 to 100 whole periods
 /// Peak response (in ADC counts) worth handing to HFI: 2 counts is ~80 mA and
 /// the observer averages hundreds of samples, so it is plenty.
-const sweep_min_amp: f32 = 2.0;
+const sweep_min_amp: f32 = 4.0;
 
 const SweepPoint = struct {
     /// Amplitude of the injected alpha-beta voltage vector (phase voltage).
