@@ -190,6 +190,9 @@ const info = struct {
     var drv_sr1: u16 = 0;
     var drv_sr2: u16 = 0;
     var sweep: ?SweepPoint = null;
+    /// VREFINT read before the gate driver is enabled - the same read after it
+    /// is what tells a broken converter from a motor with no current.
+    var vref_off: ?u16 = null;
 };
 
 /// Derive the PWM period, the interrupt rate and the observer tuning from the
@@ -316,6 +319,7 @@ pub fn main() !void {
 
     // --- gate driver is still disabled: first look at the current sense -----
     log_line("[boot] step 4/7: adc offsets, driver off ...\r\n", .{});
+    info.vref_off = adc_read_vrefint();
     info.calib_pre = calibrate_current_offsets();
     if (info.calib_pre) |c| {
         log_line("[boot] adc offsets (driver off): {d}/{d} counts\r\n", .{ c[0], c[1] });
@@ -642,11 +646,20 @@ const adc_jeoc: u32 = 1 << 2;
 fn adc_read_vrefint() ?u16 {
     const jsqr = mem_ld(adc1_base + adc_jsqr);
     const smpr1 = mem_ld(adc1_base + adc_smpr1);
-    // VREFINT is channel 17: JSQ4 (bits 4:0) selects it, SMPR1 bits 23:21 its
-    // sample time - it needs microseconds, so ask for the longest one.
+
+    // Drop whatever is already sitting in JDR1 first. Without this the very
+    // next read returns the *previous* channel's value, which is how a healthy
+    // converter can look like it is handing back one fixed number.
+    const sr = mem_ld(adc1_base + adc_sr);
+    if (sr & adc_jeoc != 0) mem_st(adc1_base + adc_sr, sr & ~adc_jeoc);
+    _ = mem_ld(adc1_base + adc_jdr1);
+
+    // VREFINT is channel 17 in JSQ4; SMPR1 bits 23:21 are its sample time, and
+    // it needs microseconds, so ask for the longest one.
     mem_st(adc_ccr, mem_ld(adc_ccr) | adc_ccr_tsvrefe);
     mem_st(adc1_base + adc_smpr1, (smpr1 & ~(@as(u32, 0b111) << 21)) | (@as(u32, 0b111) << 21));
     mem_st(adc1_base + adc_jsqr, (jsqr & ~@as(u32, 0x1F)) | 17);
+    _ = adc_read_timeout(adc1_base, 400_000); // first one can still be the old channel
     const v = adc_read_timeout(adc1_base, 400_000);
     mem_st(adc1_base + adc_jsqr, jsqr);
     mem_st(adc1_base + adc_smpr1, smpr1);
@@ -979,6 +992,29 @@ fn dc_test(volts: f32) void {
     }
 }
 
+/// PA0 is set up as an output by the pin block but its level is never written,
+/// although the comment there claims it is driven high. On some DRV8301 boards a
+/// GPIO drives the amplifier's DC_CAL input, and DC_CAL shorts the two inputs
+/// together - the amplifiers then hold their offset (exactly mid-rail) no matter
+/// what the phases do, which is indistinguishable from "no current" in every
+/// other test. So: apply a DC step, flip PA0, apply it again. If the pin gates
+/// the amplifiers, one of the two levels shows current and the other does not.
+fn probe_dc_cal_pin(volts: f32) void {
+    const gpiopa_odr: usize = 0x40020014;
+    const low = dc_axis(volts, .{ 1.0, 0.0 }, adc1_base, 1.0);
+    mem_st(gpiopa_odr, mem_ld(gpiopa_odr) | 1);
+    const high = dc_axis(volts, .{ 1.0, 0.0 }, adc1_base, 1.0);
+    mem_st(gpiopa_odr, mem_ld(gpiopa_odr) & ~@as(u32, 1));
+
+    const l_ma = milli(low.amps);
+    const h_ma = milli(high.amps);
+    if (l_ma == h_ma and l_ma < 20) {
+        log_line("[sweep] pa0 low {d} mA / high {d} mA: PA0 does not gate the shunts\r\n", .{ l_ma, h_ma });
+    } else {
+        log_line("[sweep] pa0 low {d} mA / high {d} mA: PA0 DOES change the shunt reading\r\n", .{ l_ma, h_ma });
+    }
+}
+
 /// Everything needed to tell "no current because the phases are open" from "no
 /// current because the measurement is dead", on one line, right where the sweep
 /// gives up - so it cannot be missed when the log is copied by hand.
@@ -990,10 +1026,10 @@ fn sweep_report_hardware() void {
     // An unpowered shunt amplifier sits low; one that is powered and idle sits
     // at mid-rail. Reading the internal reference proves the converter itself
     // is converting and not handing back one fixed number.
-    log_line("[sweep] hw: offsets driver off {d}/{d}, on {d}/{d}, vrefint {d} (expect ~1520), en_gate {d}, nfault {d}\r\n", .{
+    log_line("[sweep] hw: offsets driver off {d}/{d}, on {d}/{d}, vrefint off {d} on {d} (expect ~1520 both), en_gate {d}, nfault {d}\r\n", .{
         pre[0],                                 pre[1],
         info.calib_post[0],                     info.calib_post[1],
-        adc_read_vrefint() orelse 0,
+        info.vref_off orelse 0,                 adc_read_vrefint() orelse 0,
         en_gate,                                nf,
     });
     log_line("[sweep] hw: sr1 {X} frame {d} fault {d} gvdd_uv {d} pvdd_uv {d} otsd {d} oc {d}\r\n", .{
@@ -1049,6 +1085,7 @@ fn adc_sweep() void {
         sweep_report_hardware();
         dc_test(0.5);
         dc_test(1.0);
+        probe_dc_cal_pin(1.0);
         log_line("[sweep] no DC current = the path is open, not mistuned. Shunts near 2048 mean the analog side is alive, so look past it: VM at the bridge, the three motor leads, the gate driver.\r\n", .{});
     }
 }
