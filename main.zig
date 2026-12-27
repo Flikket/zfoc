@@ -1205,28 +1205,27 @@ fn iv_scan() IvFit {
     return if (fa.amps_top >= fb.amps_top) fa else fb;
 }
 
-const Probe = struct {
-    ia: f32 = 0.0,
-    ib: f32 = 0.0,
-};
-
-/// One applied vector, one polarity, against the neutral baseline. Signed, so
-/// the two channels can be combined into a vector current the same way the
-/// sweep does it.
-fn dc_one(volts: f32, axis: hfi.vec2, ticks: u32) Probe {
+/// Vector current for one direction, from the difference of +V and -V against
+/// the same winding. Differencing removes the amplifier offset, any drift and
+/// the back EMF of a carriage that the previous step set moving - the same
+/// reason the I-V curve measures that way.
+fn dc_dir(volts: f32, axis: hfi.vec2, ticks: u32) f32 {
     const neutral = hfi.vec3{ 0.5, 0.5, 0.5 };
-    const cur = hfi.inv_clarke(.{ axis[0] * volts, axis[1] * volts });
-    const adj = hfi.vec3{ 0.5 + cur[0] / vdc, 0.5 + cur[1] / vdc, 0.5 + cur[2] / vdc };
+    const up = hfi.inv_clarke(.{ axis[0] * volts, axis[1] * volts });
+    const dn = hfi.inv_clarke(.{ -axis[0] * volts, -axis[1] * volts });
+    const adj_up = hfi.vec3{ 0.5 + up[0] / vdc, 0.5 + up[1] / vdc, 0.5 + up[2] / vdc };
+    const adj_dn = hfi.vec3{ 0.5 + dn[0] / vdc, 0.5 + dn[1] / vdc, 0.5 + dn[2] / vdc };
 
-    const base_a = dc_mean(neutral, adc1_base, 200);
-    const base_b = dc_mean(neutral, adc2_base, 200);
-    const held_a = dc_mean(adj, adc1_base, ticks);
-    const held_b = dc_mean(adj, adc2_base, ticks);
+    const au = dc_mean(adj_up, adc1_base, ticks);
+    const bu = dc_mean(adj_up, adc2_base, ticks);
+    const ad = dc_mean(adj_dn, adc1_base, ticks);
+    const bd = dc_mean(adj_dn, adc2_base, ticks);
     set_duty(neutral);
-    return .{
-        .ia = count_to_amps(held_a - base_a),
-        .ib = count_to_amps(held_b - base_b),
-    };
+
+    const ia = count_to_amps((au - ad) * 0.5);
+    const ib = count_to_amps((bu - bd) * 0.5);
+    const ibeta = (ia + 2.0 * ib) / @sqrt(3.0);
+    return @sqrt(ia * ia + ibeta * ibeta);
 }
 
 /// Six directions, one polarity each. A half bridge whose upper device is dead
@@ -1241,15 +1240,12 @@ fn phase_scan() void {
     const volts: f32 = 2.0;
     var ma: [6]u32 = undefined;
 
-    log_line("[sweep] which half bridge is not switching: {d} mV into six directions\r\n", .{
+    log_line("[sweep] which half bridge is not switching: {d} mV into six directions, +V minus -V\r\n", .{
         @as(u32, @intFromFloat(volts * 1000.0 + 0.5)),
     });
     for (degs, 0..) |d, k| {
         const ang = d * std.math.pi / 180.0;
-        const pr = dc_one(volts, .{ @cos(ang), @sin(ang) }, 600);
-        // same inverse Clarke as everywhere else: i_beta from both channels
-        const ibeta = (pr.ia + 2.0 * pr.ib) / @sqrt(3.0);
-        const mag = @sqrt(pr.ia * pr.ia + ibeta * ibeta);
+        const mag = dc_dir(volts, .{ @cos(ang), @sin(ang) }, 600);
         ma[k] = @intCast(@max(milli(mag), 0));
         log_line("[sweep] dir {d:0>3} deg ({s}): {d} mA\r\n", .{ @as(u32, @intFromFloat(d)), names[k], ma[k] });
     }
@@ -1265,7 +1261,7 @@ fn phase_scan() void {
         hi = @max(hi, m);
     }
     if (hi > 0 and @as(u64, lo) * 10 < @as(u64, hi) * 6) {
-        log_line("[sweep] {s} draws {d} mA where {d} mA is normal: that half of the bridge conducts through a body diode only. Check that FET and its gate drive.\r\n", .{ names[lo_k], lo, hi });
+        log_line("[sweep] {s} draws {d} mA where {d} mA is normal: that half of the bridge conducts through a body diode only. Check that FET, its gate resistor and the DRV output.\r\n", .{ names[lo_k], lo, hi });
     } else {
         log_line("[sweep] all six directions are within 40% of each other: both halves of every leg are switching\r\n", .{});
     }
