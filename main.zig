@@ -3,16 +3,23 @@
 //! Everything that is not needed for the position estimate is switched off:
 //! no open loop spinning, no current/torque control. The estimated electrical
 //! rotor angle is streamed out on USART2 (115200 8N1, PA2 = TX, PA3 = RX) at
-//! 100 Hz:
+//! 50 Hz:
 //!
-//!     pos: 123.4 deg  err: -12  hf: 312 mA
+//!     pos: 123.4 err: -12 hf: 312 ia: -27354 iapp: 88 ib: -27313 ibpp: 82 miss: 0
 //!
-//!     pos  - estimated electrical angle, 0.0 .. 359.9 deg
-//!     err  - internal PLL error * 1000 (0 when locked, saturates at +-1000)
-//!     hf   - amplitude of the injected high frequency current
+//!     pos      estimated electrical angle, 0.0 .. 359.9 deg
+//!     err      internal PLL error * 1000 (0 when locked, saturates at +-1000)
+//!     hf       amplitude of the injected high frequency current [mA]
+//!     ia, ib   measured phase currents [mA]
+//!     iapp,ibpp peak to peak of ia/ib over the telemetry block [mA] - this is
+//!              where the injected HF current shows up
+//!     miss     ADC conversions that timed out (must stay 0)
 //!
 //! The angle is known modulo 180 deg (see the comment in hfi.zig): rotating
 //! the shaft by hand should show a jump at +-180 deg, not a smooth 360.
+//!
+//! The boot banner is printed at start up and repeated every ~12 s, so it also
+//! shows up if the serial port is opened after the board was reset.
 //!
 //! Interesting knobs live in `observer_cfg` below.
 
@@ -28,10 +35,14 @@ comptime {
 // Tunables
 // ---------------------------------------------------------------------------
 
-/// TIM1 is centre aligned, PSC = 0, clocked from the 168 MHz APB2 timer
-/// clock, so one PWM period (and one control step) is 2*ARR/168e6 ~ 25 us,
-/// i.e. 40 kHz.
+/// TIM1 is centre aligned, PSC = 0.
 const pwm_arr: u16 = 2100 - 1;
+
+/// APB2 prescaler is /4 (see init()), so PCLK2 = 42 MHz and the TIM1 clock is
+/// 2*PCLK2 = 84 MHz. One centre aligned period is 2*ARR/84e6 ~ 50 us, i.e. the
+/// control interrupt runs at ~20 kHz.
+const timer_clock_hz: f32 = 84e6;
+const isr_hz: f32 = timer_clock_hz / (2.0 * @as(f32, @floatFromInt(pwm_arr + 1)));
 
 /// DC bus voltage used to scale the phase voltages into PWM duties [V].
 /// The HFI observer does not need it to be exact (it only scales the
@@ -45,7 +56,7 @@ const current_gain: f32 = 40.0; // DRV8301 amplifier gain
 const shunt_ohm: f32 = 0.0005; // 0.5 mOhm
 
 const observer_cfg = hfi.Config{
-    .sample_hz = 40_000.0,
+    .sample_hz = isr_hz, // ~20 kHz
     .inject_hz = 1_000.0,
     // 0.5 V at 1 kHz into ~120 uH is ~0.7 A of HF current. Raise it if `hf`
     // in the UART frame is too small/noisy, lower it if the motor sings too
@@ -58,9 +69,11 @@ const observer_cfg = hfi.Config{
     .angle_trim = 0.0,
 };
 
-/// UART frame rate = ISR rate / telemetry_div (800 -> 50 Hz with the 40 kHz
-/// interrupt, and the long frame still fits in the 115200 baud budget).
-const telemetry_div: u32 = 800;
+/// UART frame rate = isr_hz / telemetry_div (400 -> 50 Hz at 20 kHz).
+const telemetry_div: u32 = 400;
+
+/// Repeat the boot banner every N telemetry frames (50 Hz * 12 s).
+const banner_period: u32 = 600;
 
 // ---------------------------------------------------------------------------
 // Global state (filled by the TIM1 CC interrupt, read by main)
@@ -82,7 +95,15 @@ const telemetry = struct {
     /// where the injected HF current shows up.
     var ia_pp: u32 = 0;
     var ib_pp: u32 = 0;
-    var current_offset_counts: [2]u16 = .{ 0, 0 };
+    /// ADC conversions that timed out since reset.
+    var adc_misses: u32 = 0;
+};
+
+/// Values that the ISR keeps around between frames.
+const isr_diag = struct {
+    var ia: f32 = 0.0;
+    var ib: f32 = 0.0;
+    var adc_misses: u32 = 0;
 };
 
 /// min/max of the measured currents since the last telemetry frame.
@@ -109,12 +130,30 @@ const block = struct {
     }
 };
 
+/// Boot time results, printed by the banner (which repeats, so they are kept).
+const info = struct {
+    var calib_pre: ?[2]u16 = null;
+    var calib_post: [2]u16 = .{ 0, 0 };
+    var drv_sr1: u16 = 0;
+    var drv_sr2: u16 = 0;
+};
+
 pub fn main() !void {
     init(); // 168 MHz clock tree
 
     @as(*u32, @ptrFromInt(0xE000ED88)).* |= 0x00F00000; // FPU enable
 
+    // --- USART first: the very first thing on the wire is a marker, so a
+    // silent port means main() never got here at all -----------------------
     cm.RCC.AHB1ENR.GPIOAEN = 1;
+    cm.RCC.APB1ENR.USART2EN = 1;
+    cm.GPIOA.MODER.MODER2 = 0b10; // PA2 = TX
+    cm.GPIOA.MODER.MODER3 = 0b10; // PA3 = RX
+    cm.GPIOA.AFRL.AFRL2 = 7;
+    cm.GPIOA.AFRL.AFRL3 = 7;
+    usart_init(cm.USART2, 42e+6, 115200);
+    log_line("\n[boot] alive: sysclk 168 MHz, tim1 {d} Hz, uart 115200\n", .{@as(u32, @intFromFloat(isr_hz))});
+
     cm.RCC.AHB1ENR.GPIOBEN = 1;
     cm.RCC.AHB1ENR.GPIOCEN = 1;
     cm.RCC.AHB1ENR.GPIODEN = 1;
@@ -123,9 +162,10 @@ pub fn main() !void {
     cm.RCC.APB2ENR.TIM1EN = 1;
     cm.RCC.APB2ENR.ADC1EN = 1;
     cm.RCC.APB2ENR.ADC2EN = 1;
+    log_line("[boot] step 1/7: clocks + uart done\n", .{});
 
     // ADC clock: the register map has no ADCPRE field, so set it raw.
-    // PCLK2/4 = 21 MHz (the ADC is specified up to 36 MHz).
+    // ADCPRE = /4 -> 10.5 MHz (the ADC is specified up to 36 MHz).
     const rcc_cfgr: *volatile u32 = @ptrFromInt(0x40023808);
     rcc_cfgr.* = (rcc_cfgr.* & ~@as(u32, 0b11 << 16)) | (@as(u32, 1) << 16);
 
@@ -135,13 +175,6 @@ pub fn main() !void {
     cm.GPIOB.MODER.MODER2 = 0b01;
     cm.GPIOD.MODER.MODER2 = 0b00;
     cm.GPIOB.ODR.ODR2 = 1;
-
-    // USART2 on PA2/PA3
-    cm.GPIOA.MODER.MODER2 = 0b10;
-    cm.GPIOA.MODER.MODER3 = 0b10;
-    cm.GPIOA.AFRL.AFRL2 = 7;
-    cm.GPIOA.AFRL.AFRL3 = 7;
-    usart_init(cm.USART2, 42e+6, 115200);
 
     // SPI3 (DRV8301) - PB12 is the enable pin, PC13 the chip select
     cm.GPIOB.MODER.MODER12 = 0b01;
@@ -158,6 +191,7 @@ pub fn main() !void {
     cm.GPIOC.AFRH.AFRH11 = 6;
     cm.GPIOC.AFRH.AFRH12 = 6;
     spi_init(cm.SPI3);
+    log_line("[boot] step 2/7: drv8301 pins + spi3 init done\n", .{});
 
     // Current sense inputs: PC0 -> ADC1 injected ch10, PC1 -> ADC2 injected ch11
     cm.GPIOC.MODER.MODER0 = 0b11;
@@ -190,57 +224,43 @@ pub fn main() !void {
     cm.RCC.APB2RSTR.TIM1RST = 1;
     cm.RCC.APB2RSTR.TIM1RST = 0;
     adv_tim_init(cm.TIM1, 0, pwm_arr);
-    cm.TIM1.CR1.CEN = 1; // the ADC is triggered from TIM1 CC3, so start it now
+    cm.TIM1.CR1.CEN = 1; // the ADC is triggered from TIM1, so start it now
+    log_line("[boot] step 3/7: tim1 + adc started, duty 50%\n", .{});
 
     // --- gate driver is still disabled: first look at the current sense -----
-    const calib_pre = calibrate_current_offsets();
+    log_line("[boot] step 4/7: adc offsets, driver off ...\n", .{});
+    info.calib_pre = calibrate_current_offsets();
+    if (info.calib_pre) |c| {
+        log_line("[boot] adc offsets (driver off): {d}/{d} counts\n", .{ c[0], c[1] });
+    } else {
+        log_line("[boot] adc offsets (driver off): NO CONVERSION!\n", .{});
+    }
 
     // --- DRV8301: enable + configure (SPI3) --------------------------------
+    log_line("[boot] step 5/7: drv8301 enable + spi ...\n", .{});
     cm.GPIOB.ODR.ODR12 = 1;
-    for (0..100_000) |_| {}
-    const sr1 = drv8301_cmd.transmit(0b1_0000_00000000001); // status register 1
-    const sr2 = drv8301_cmd.transmit(0b1_0001_00000000010); // status register 2
+    delay_ms(10);
+    info.drv_sr1 = drv8301_cmd.transmit(0b1_0000_00000000001) orelse 0xDEAD; // status register 1
+    info.drv_sr2 = drv8301_cmd.transmit(0b1_0001_00000000010) orelse 0xDEAD; // status register 2
     _ = drv8301_cmd.transmit(0b0_0010_00101111010); // control register 1
     _ = drv8301_cmd.transmit(0b0_0011_00000001000); // control register 2
+    log_line("[boot] drv8301 sr1={X} sr2={X} (DEAD = spi timeout)\n", .{ info.drv_sr1, info.drv_sr2 });
 
     // The amplifiers only settle once the driver is on and the phases are
-    // switching (they drive ~50% duty, so there is no motor current), so the
+    // switching (they drive 50% duty, so there is no motor current), so the
     // offsets that are actually used are measured here, not above.
-    for (0..400_000) |_| {}
-    const calib_post: [2]u16 = calibrate_current_offsets() orelse calib_pre orelse .{ 0, 0 };
+    log_line("[boot] step 6/7: adc offsets, driver on ...\n", .{});
+    delay_ms(50);
+    info.calib_post = calibrate_current_offsets() orelse info.calib_pre orelse .{ 0, 0 };
+    log_line("[boot] adc offsets (driver on): {d}/{d} counts\n", .{ info.calib_post[0], info.calib_post[1] });
+
+    send_banner();
 
     // --- from here on the HFI observer owns the inverter -------------------
     // TIM1_CC is IRQ 27: NVIC_IPR[27] = 0xE000E400 + 27, bit 27 of ISER0
     @as(*u8, @ptrFromInt(0xE000E41B)).* = 0x20; // priority
     @as(*u32, @ptrFromInt(0xE000E100)).* |= 1 << 27; // enable
-
-    var buf: [256]u8 = @splat(0);
-    const pre = calib_pre orelse .{ 0, 0 };
-    usart_transmit(cm.USART2, std.fmt.bufPrint(&buf,
-        \\
-        \\=== zfoc HFI bring-up ===
-        \\pwm: arr {d}, vdc {d} V, current {d} x {d} uOhm = {d} mA/count
-        \\inject: {d} mV @ {d} Hz, demod lpf {d} Hz
-        \\adc offsets: driver off {d}/{d}, driver on {d}/{d} counts ({s})
-        \\drv8301: sr1={X} sr2={X}
-        \\
-    , .{
-        pwm_arr,
-        @as(u32, @intFromFloat(vdc)),
-        @as(u32, @intFromFloat(current_gain)),
-        @as(u32, @intFromFloat(shunt_ohm * 1e6)),
-        @as(u32, @intFromFloat(1000.0 * adc_vref / adc_full_scale / (current_gain * shunt_ohm))),
-        @as(u32, @intFromFloat(observer_cfg.inject_volts * 1000.0)),
-        @as(u32, @intFromFloat(observer_cfg.inject_hz)),
-        @as(u32, @intFromFloat(observer_cfg.demod_lpf_hz)),
-        pre[0],
-        pre[1],
-        calib_post[0],
-        calib_post[1],
-        if (calib_pre != null) "ok" else "NO CONVERSION, check the ADC trigger",
-        sr1,
-        sr2,
-    }) catch "");
+    log_line("[boot] step 7/7: irq on, hfi running\n", .{});
 
     // --- telemetry loop ----------------------------------------------------
     var seen: u32 = 0;
@@ -249,14 +269,19 @@ pub fn main() !void {
         const frame = @atomicLoad(u32, &telemetry.frame, .acquire);
         if (frame == seen) {
             idle +%= 1;
-            // nothing from the control interrupt: say so once, it is the most
-            // likely bring-up failure (no IRQ, no ADC trigger, ...)
-            if (idle == 20_000_000)
-                usart_transmit(cm.USART2, "no TIM1_CC interrupt / no telemetry\n");
+            // Nothing from the control interrupt: say so every few seconds, it
+            // is the most likely bring-up failure (no IRQ, no ADC trigger...).
+            // This line must never appear in a working setup.
+            if (idle == 100_000_000) {
+                idle = 0;
+                log_line("[boot] no telemetry from the control interrupt\n", .{});
+            }
             continue;
         }
         seen = frame;
         idle = 0;
+
+        if (seen % banner_period == 0) send_banner();
 
         const deg10 = @atomicLoad(u32, &telemetry.angle_deg10, .monotonic) % 3600;
         const err = @atomicLoad(i32, &telemetry.err_milli, .monotonic);
@@ -265,56 +290,72 @@ pub fn main() !void {
         const ib_ma = @atomicLoad(i32, &telemetry.ib_ma, .monotonic);
         const ia_pp = @atomicLoad(u32, &telemetry.ia_pp, .monotonic);
         const ib_pp = @atomicLoad(u32, &telemetry.ib_pp, .monotonic);
+        const misses = @atomicLoad(u32, &telemetry.adc_misses, .monotonic);
 
-        usart_transmit(cm.USART2, std.fmt.bufPrint(&buf,
-            "pos: {d}.{d} err: {d} hf: {d} ia: {d} iapp: {d} ib: {d} ibpp: {d}\n",
-            .{ deg10 / 10, deg10 % 10, err, hf_ma, ia_ma, ia_pp, ib_ma, ib_pp },
-        ) catch "");
+        log_line("pos: {d}.{d} err: {d} hf: {d} ia: {d} iapp: {d} ib: {d} ibpp: {d} miss: {d}\n", .{
+            deg10 / 10, deg10 % 10, err, hf_ma, ia_ma, ia_pp, ib_ma, ib_pp, misses,
+        });
     }
 }
 
 // ---------------------------------------------------------------------------
-// Control interrupt: one call per PWM period (40 kHz)
+// Control interrupt: one call per PWM period (~20 kHz)
 // ---------------------------------------------------------------------------
 
 pub fn tim1cc_handler() void {
     if (cm.TIM1.SR.CC4IF != 1) return;
     cm.TIM1.SR.CC4IF = 0;
 
-    // measured phase currents (ADC1 -> A, ADC2 -> B)
-    const ia = adc_to_amps(adc1_read(), current_offset_v[0]);
-    const ib = adc_to_amps(adc2_read(), current_offset_v[1]);
+    isr_ticks +%= 1;
 
+    // Never block in here: a dead ADC (wrong trigger, clock, ...) must not
+    // freeze the firmware, otherwise nothing at all reaches the UART.
+    const raw_a = adc_read_fast(cm.ADC1) orelse {
+        isr_diag.adc_misses +%= 1;
+        if (isr_ticks % telemetry_div == 0) publish_telemetry();
+        return;
+    };
+    const raw_b = adc_read_fast(cm.ADC2) orelse {
+        isr_diag.adc_misses +%= 1;
+        if (isr_ticks % telemetry_div == 0) publish_telemetry();
+        return;
+    };
+
+    // measured phase currents (ADC1 -> A, ADC2 -> B)
+    const ia = adc_to_amps(raw_a, current_offset_v[0]);
+    const ib = adc_to_amps(raw_b, current_offset_v[1]);
+    isr_diag.ia = ia;
+    isr_diag.ib = ib;
     block.update(ia, ib);
 
     // HFI observer: infer the rotor position, return the voltages to apply
     const v_abc = observer.step(ia, ib);
     set_duty(hfi.svpwm(v_abc, vdc));
 
-    isr_ticks +%= 1;
-    if (isr_ticks % telemetry_div == 0) publish_telemetry(ia, ib);
+    if (isr_ticks % telemetry_div == 0) publish_telemetry();
 }
 
-fn publish_telemetry(ia: f32, ib: f32) void {
+fn publish_telemetry() void {
     // @round is a soft-float call on a Cortex-M4F, x + 0.5 is enough here
     const deg10: u32 = @intFromFloat(observer.angleDeg() * 10.0 + 0.5);
     @atomicStore(u32, &telemetry.angle_deg10, deg10, .monotonic);
     @atomicStore(i32, &telemetry.err_milli, @intFromFloat(observer.err * 1000.0), .monotonic);
     @atomicStore(u32, &telemetry.hf_ma, @intFromFloat(observer.mag * 1000.0 + 0.5), .monotonic);
-    @atomicStore(i32, &telemetry.ia_ma, i32_from_milli(ia), .monotonic);
-    @atomicStore(i32, &telemetry.ib_ma, i32_from_milli(ib), .monotonic);
-    @atomicStore(u32, &telemetry.ia_pp, pp_milli(block.ia_min, block.ia_max), .monotonic);
-    @atomicStore(u32, &telemetry.ib_pp, pp_milli(block.ib_min, block.ib_max), .monotonic);
+    @atomicStore(i32, &telemetry.ia_ma, milli(isr_diag.ia), .monotonic);
+    @atomicStore(i32, &telemetry.ib_ma, milli(isr_diag.ib), .monotonic);
+    @atomicStore(u32, &telemetry.ia_pp, milli_pp(block.ia_min, block.ia_max), .monotonic);
+    @atomicStore(u32, &telemetry.ib_pp, milli_pp(block.ib_min, block.ib_max), .monotonic);
+    @atomicStore(u32, &telemetry.adc_misses, isr_diag.adc_misses, .monotonic);
     block.started = false;
     _ = @atomicRmw(u32, &telemetry.frame, .Add, 1, .release);
 }
 
-fn i32_from_milli(x: f32) i32 {
+fn milli(x: f32) i32 {
     const scaled = x * 1000.0;
     return @intFromFloat(if (scaled >= 0.0) scaled + 0.5 else scaled - 0.5);
 }
 
-fn pp_milli(lo: f32, hi: f32) u32 {
+fn milli_pp(lo: f32, hi: f32) u32 {
     const pp = (hi - lo) * 1000.0;
     return if (pp <= 0.0) 0 else @intFromFloat(pp + 0.5);
 }
@@ -329,9 +370,9 @@ fn set_duty(duties: hfi.vec3) void {
 }
 
 fn duty_count(duty: f32) u16 {
-    // Keep a couple of counts away from 0% and 100%: the ADC trigger is the
-    // CC3 compare event, with a compare value of exactly ARR (100%) or 0 it
-    // would never come and adc_read() would block forever.
+    // Keep a couple of counts away from 0% and 100%: the ADC trigger is a
+    // timer compare event, with a compare value of exactly ARR (100%) or 0 it
+    // might never come.
     const arr: f32 = @floatFromInt(pwm_arr);
     return @intFromFloat(std.math.clamp(duty * arr + 0.5, 2.0, arr - 2.0));
 }
@@ -348,8 +389,8 @@ fn calibrate_current_offsets() ?[2]u16 {
     const samples = 512;
     var sum: [2]u32 = .{ 0, 0 };
     for (0..samples) |_| {
-        const a = adc_read_timeout(cm.ADC1) orelse return null;
-        const b = adc_read_timeout(cm.ADC2) orelse return null;
+        const a = adc_read_timeout(cm.ADC1, 400_000) orelse return null;
+        const b = adc_read_timeout(cm.ADC2, 400_000) orelse return null;
         sum[0] += a;
         sum[1] += b;
     }
@@ -364,15 +405,59 @@ fn calibrate_current_offsets() ?[2]u16 {
     return counts;
 }
 
-/// Bounded version of adc_read(): ~1 ms of waiting at 168 MHz.
-fn adc_read_timeout(adc: type) ?u16 {
-    var timeout: u32 = 40_000;
+/// Bounded ADC read, safe to use from the interrupt: ~10 us at most.
+fn adc_read_fast(adc: type) ?u16 {
+    return adc_read_timeout(adc, 400);
+}
+
+fn adc_read_timeout(adc: type, iterations: u32) ?u16 {
+    var timeout = iterations;
     while (adc.SR.JEOC == 0) {
         timeout -= 1;
         if (timeout == 0) return null;
     }
     adc.SR.JEOC = 0;
     return adc.JDR1.JDATA;
+}
+
+// ---------------------------------------------------------------------------
+// UART helpers
+// ---------------------------------------------------------------------------
+
+fn log_line(comptime fmt: []const u8, args: anytype) void {
+    var buf: [200]u8 = undefined;
+    usart_transmit(cm.USART2, std.fmt.bufPrint(&buf, fmt, args) catch "");
+}
+
+fn send_banner() void {
+    var buf: [256]u8 = undefined;
+    const pre = info.calib_pre orelse .{ 0, 0 };
+    usart_transmit(cm.USART2, std.fmt.bufPrint(&buf,
+        \\=== zfoc HFI bring-up ===
+        \\pwm arr {d} @ {d} Hz, vdc {d} V, current {d} x {d} uOhm = {d} mA/count
+        \\inject {d} mV @ {d} Hz, demod lpf {d} Hz, pll {d}/{d}
+        \\adc offsets: driver off {d}/{d}, driver on {d}/{d} counts
+        \\drv8301: sr1={X} sr2={X}
+        \\
+    , .{
+        pwm_arr,
+        @as(u32, @intFromFloat(isr_hz)),
+        @as(u32, @intFromFloat(vdc)),
+        @as(u32, @intFromFloat(current_gain)),
+        @as(u32, @intFromFloat(shunt_ohm * 1e6)),
+        @as(u32, @intFromFloat(1000.0 * adc_vref / adc_full_scale / (current_gain * shunt_ohm))),
+        @as(u32, @intFromFloat(observer_cfg.inject_volts * 1000.0)),
+        @as(u32, @intFromFloat(observer_cfg.inject_hz)),
+        @as(u32, @intFromFloat(observer_cfg.demod_lpf_hz)),
+        @as(u32, @intFromFloat(observer_cfg.pll_kp)),
+        @as(u32, @intFromFloat(observer_cfg.pll_ki)),
+        pre[0],
+        pre[1],
+        info.calib_post[0],
+        info.calib_post[1],
+        info.drv_sr1,
+        info.drv_sr2,
+    }) catch "");
 }
 
 // ---------------------------------------------------------------------------
@@ -384,13 +469,13 @@ const drv8301_cmd = packed struct(u16) {
     addr: u4 = 0,
     data: u11 = 0,
 
-    fn transmit(frame: u16) u16 {
-        cm.GPIOC.BSRR.BR13 = 1;
+    fn transmit(frame: u16) ?u16 {
+        cm.GPIOC.BSRR.BR13 = 1; // nSCS low
         _ = spi_transmit(cm.SPI3, frame);
-        cm.GPIOC.BSRR.BS13 = 1;
-        cm.GPIOC.BSRR.BR13 = 1;
+        cm.GPIOC.BSRR.BS13 = 1; // nSCS high
+        cm.GPIOC.BSRR.BR13 = 1; // nSCS low
         const x = spi_transmit(cm.SPI3, 0xFFFF);
-        cm.GPIOC.BSRR.BS13 = 1;
+        cm.GPIOC.BSRR.BS13 = 1; // nSCS high
         return x;
     }
 };
@@ -409,17 +494,33 @@ fn spi_init(spi: type) void {
     spi.CR1.SPE = 1;
 }
 
-fn spi_transmit(spi: type, tx: u16) u16 {
-    while (spi.SR.TXE == 0) {}
+/// Bounded SPI transfer. Every wait has a timeout: an unresponsive slave (not
+/// powered, wrong mode, ...) must not be able to hang the firmware before the
+/// UART says anything.
+fn spi_transmit(spi: type, tx: u16) ?u16 {
+    var t: u32 = 100_000;
+    while (spi.SR.TXE == 0) {
+        t -= 1;
+        if (t == 0) return null;
+    }
     spi.DR.DR = tx;
-    while (spi.SR.BSY == 1) {}
-    while (spi.SR.RXNE == 0) {}
+
+    t = 100_000;
+    while (spi.SR.BSY == 1) {
+        t -= 1;
+        if (t == 0) return null;
+    }
+
+    t = 100_000;
+    while (spi.SR.RXNE == 0) {
+        t -= 1;
+        if (t == 0) return null;
+    }
     return spi.DR.*.DR;
 }
 
 // ---------------------------------------------------------------------------
-// ADC (injected, hardware triggered by TIM1_CC3, one conversion per PWM
-// period in parallel with the PWM ripple peak)
+// ADC (injected, hardware triggered by TIM1, one conversion per PWM period)
 // ---------------------------------------------------------------------------
 
 fn adc1_init() void {
@@ -435,13 +536,6 @@ fn adc1_init() void {
     adc.CR2.ADON = 1;
 }
 
-fn adc1_read() u16 {
-    const adc = cm.ADC1;
-    while (adc.SR.JEOC == 0) {}
-    adc.SR.JEOC = 0;
-    return adc.JDR1.JDATA;
-}
-
 fn adc2_init() void {
     const adc = cm.ADC2;
     adc.CR1.RES = 0b00;
@@ -455,15 +549,8 @@ fn adc2_init() void {
     adc.CR2.ADON = 1;
 }
 
-fn adc2_read() u16 {
-    const adc = cm.ADC2;
-    while (adc.SR.JEOC == 0) {}
-    adc.SR.JEOC = 0;
-    return adc.JDR1.JDATA;
-}
-
 // ---------------------------------------------------------------------------
-// TIM1 (centre aligned, 3 complementary pairs, CC4 interrupt at 40 kHz)
+// TIM1 (centre aligned, 3 complementary pairs, CC4 interrupt)
 // ---------------------------------------------------------------------------
 
 fn adv_tim_init(tim: type, psc: u16, arr: u16) void {
@@ -529,6 +616,26 @@ fn usart_transmit(usart: type, buf: []const u8) void {
         while (usart.SR.TXE == 0) {}
         usart.DR.DR = char;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Delay
+// ---------------------------------------------------------------------------
+
+/// Busy wait that the optimizer cannot remove (a plain `for (0..N) |_| {}` is
+/// deleted in ReleaseFast). One iteration is a volatile store + loop, ~4 cycles
+/// at 168 MHz.
+var delay_sink: u32 = 0;
+
+fn delay_loops(n: u32) void {
+    var i: u32 = 0;
+    while (i < n) : (i += 1) {
+        @as(*volatile u32, &delay_sink).* = i;
+    }
+}
+
+fn delay_ms(ms: u32) void {
+    delay_loops(ms *% 42_000);
 }
 
 // ---------------------------------------------------------------------------
