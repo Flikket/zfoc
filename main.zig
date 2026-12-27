@@ -547,6 +547,10 @@ const adc_cr2: usize = 0x08;
 const tim1_sr: usize = 0x10; // NOT 0x04: that is CR2, where MMS = 111 holds bit 4 high
 const tim1_cc4if: u32 = 1 << 4;
 const adc_jsqr: usize = 0x38;
+const adc_smpr1: usize = 0x0C;
+/// ADC common control register (shared by ADC1/2/3), for the internal reference.
+const adc_ccr: usize = 0x40012304;
+const adc_ccr_tsvrefe: u32 = 1 << 23;
 
 
 fn set_duty(duties: hfi.vec3) void {
@@ -630,6 +634,26 @@ const adc_jdr1: usize = 0x3C;
 const adc_jeoc: u32 = 1 << 2;
 
 /// Bounded ADC read, safe to use from the interrupt: ~10 us at most.
+/// Read the internal 1.21 V reference through ADC1. The point is not the value
+/// itself but that it is *not* the same number the shunt channel returns: a
+/// converter that is stuck, mis-sequenced or reading the wrong input answers
+/// this and the shunts identically, and that would otherwise look exactly like
+/// "the phases carry no current".
+fn adc_read_vrefint() ?u16 {
+    const jsqr = mem_ld(adc1_base + adc_jsqr);
+    const smpr1 = mem_ld(adc1_base + adc_smpr1);
+    // VREFINT is channel 17: JSQ4 (bits 4:0) selects it, SMPR1 bits 23:21 its
+    // sample time - it needs microseconds, so ask for the longest one.
+    mem_st(adc_ccr, mem_ld(adc_ccr) | adc_ccr_tsvrefe);
+    mem_st(adc1_base + adc_smpr1, (smpr1 & ~(@as(u32, 0b111) << 21)) | (@as(u32, 0b111) << 21));
+    mem_st(adc1_base + adc_jsqr, (jsqr & ~@as(u32, 0x1F)) | 17);
+    const v = adc_read_timeout(adc1_base, 400_000);
+    mem_st(adc1_base + adc_jsqr, jsqr);
+    mem_st(adc1_base + adc_smpr1, smpr1);
+    mem_st(adc_ccr, mem_ld(adc_ccr) & ~adc_ccr_tsvrefe);
+    return v;
+}
+
 fn adc_read_fast(adc_base: usize) ?u16 {
     return adc_read_timeout(adc_base, 400);
 }
@@ -959,20 +983,25 @@ fn dc_test(volts: f32) void {
 /// current because the measurement is dead", on one line, right where the sweep
 /// gives up - so it cannot be missed when the log is copied by hand.
 fn sweep_report_hardware() void {
-    var buf: [256]u8 = undefined;
     const sr1 = drv8301_cmd.transmit(0b1_0000_00000000001) orelse 0xDEAD;
     const en_gate: u32 = if (mem_ld(gpiob_odr) & gpiob_engate != 0) 1 else 0;
     const nf: u32 = if (mem_ld(gpiod_idr) & gpiod_nfault != 0) 1 else 0;
-    uart.blast(uart.USART2, std.fmt.bufPrint(&buf,
-        "[sweep] hw: shunts {d}/{d} counts (mid-rail 2048), en_gate {d}, nfault {d}, sr1 {X} (frame {d} fault {d} gvdd_uv {d} pvdd_uv {d})\r\n",
-        .{
-            info.calib_post[0],                              info.calib_post[1],
-            en_gate,                                         nf,
-            sr1,                                             (sr1 >> 15) & 1,
-            (sr1 >> 10) & 1,                                 (sr1 >> 9) & 1,
-            (sr1 >> 8) & 1,
-        },
-    ) catch "", uart_baud);
+    const pre = info.calib_pre orelse .{ 0, 0 };
+    // An unpowered shunt amplifier sits low; one that is powered and idle sits
+    // at mid-rail. Reading the internal reference proves the converter itself
+    // is converting and not handing back one fixed number.
+    log_line("[sweep] hw: offsets driver off {d}/{d}, on {d}/{d}, vrefint {d} (expect ~1520), en_gate {d}, nfault {d}\r\n", .{
+        pre[0],                                 pre[1],
+        info.calib_post[0],                     info.calib_post[1],
+        adc_read_vrefint() orelse 0,
+        en_gate,                                nf,
+    });
+    log_line("[sweep] hw: sr1 {X} frame {d} fault {d} gvdd_uv {d} pvdd_uv {d} otsd {d} oc {d}\r\n", .{
+        sr1,             (sr1 >> 15) & 1,
+        (sr1 >> 10) & 1, (sr1 >> 9) & 1,
+        (sr1 >> 8) & 1,  (sr1 >> 7) & 1,
+        sr1 & 0x3F,
+    });
 }
 
 fn adc_sweep() void {
