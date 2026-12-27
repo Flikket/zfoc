@@ -193,6 +193,9 @@ const info = struct {
     /// VREFINT read before the gate driver is enabled - the same read after it
     /// is what tells a broken converter from a motor with no current.
     var vref_off: ?u16 = null;
+    /// Set when one phase conducts in neither direction. The HFI observer is
+    /// then switched off instead of driving a broken bridge with a carrier.
+    var phase_missing: ?u8 = null;
 };
 
 /// Derive the PWM period, the interrupt rate and the observer tuning from the
@@ -360,6 +363,35 @@ pub fn main() !void {
     }
 
     send_banner();
+
+    if (info.phase_missing) |ph| {
+        // Fail safe: a carrier into a bridge with one open phase drives two
+        // windings with several amps and can estimate nothing. Hold the phases
+        // at neutral and say so, rather than filling the log with a wandering
+        // angle that means nothing.
+        set_duty(.{ 0.5, 0.5, 0.5 });
+        log_line("[boot] HFI DISABLED: phase {s} is not in the circuit. Nothing to tune until it is.\r\n", .{
+            switch (ph) {
+                0 => "A",
+                1 => "B",
+                else => "C",
+            },
+        });
+        var quiet: u32 = 0;
+        while (true) {
+            quiet +%= 1;
+            if (quiet == 40_000_000) {
+                quiet = 0;
+                log_line("[boot] still waiting: phase {s} open, bridge parked at 50%\r\n", .{
+                    switch (ph) {
+                        0 => "A",
+                        1 => "B",
+                        else => "C",
+                    },
+                });
+            }
+        }
+    }
 
     // --- from here on the HFI observer owns the inverter -------------------
     // TIM1_CC is IRQ 27: NVIC_IPR[27] = 0xE000E400 + 27, bit 27 of ISER0
@@ -1277,6 +1309,7 @@ fn phase_scan() void {
         const src = ma[pr[0]];
         const snk = ma[pr[1]];
         if (src * 10 < best_sum and snk * 10 < best_sum) {
+            info.phase_missing = @intCast(worst);
             log_line("[sweep] PHASE {s} IS NOT IN THE CIRCUIT: it sources {d} mA and sinks {d} mA where the others carry {d} mA. Check the winding, its lead and the board terminal - a gate drive fault cannot kill both halves and leave sr1 clean.\r\n", .{
                 phase_names[worst], src, snk, best_sum / 2,
             });
