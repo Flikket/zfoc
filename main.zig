@@ -1250,20 +1250,47 @@ fn phase_scan() void {
         log_line("[sweep] dir {d:0>3} deg ({s}): {d} mA\r\n", .{ @as(u32, @intFromFloat(d)), names[k], ma[k] });
     }
 
-    var lo: u32 = 0xFFFF_FFFF;
-    var hi: u32 = 0;
-    var lo_k: usize = 0;
-    for (ma, 0..) |m, k| {
-        if (m < lo) {
-            lo = m;
-            lo_k = k;
+    // Pair the directions by phase: 0 sources / 180 sinks is A, 120/300 is B,
+    // 240/60 is C. A phase that conducts one way but not the other has one dead
+    // device; a phase that conducts neither way is not in the circuit at all,
+    // and no gate drive fault takes out both devices and leaves the driver
+    // reporting sr1 = 0.
+    const pairs = [_][2]usize{ .{ 0, 3 }, .{ 2, 5 }, .{ 4, 1 } };
+    const phase_names = [_][]const u8{ "A", "B", "C" };
+    var worst: usize = 0;
+    var worst_sum: u64 = 0xFFFF_FFFF;
+    var best_sum: u64 = 0;
+    for (pairs, 0..) |pr, k| {
+        const sum: u64 = @as(u64, ma[pr[0]]) + @as(u64, ma[pr[1]]);
+        if (sum < worst_sum) {
+            worst_sum = sum;
+            worst = k;
         }
-        hi = @max(hi, m);
+        best_sum = @max(best_sum, sum);
     }
-    if (hi > 0 and @as(u64, lo) * 10 < @as(u64, hi) * 6) {
-        log_line("[sweep] {s} draws {d} mA where {d} mA is normal: that half of the bridge conducts through a body diode only. Check that FET, its gate resistor and the DRV output.\r\n", .{ names[lo_k], lo, hi });
+    if (best_sum == 0) {
+        log_line("[sweep] no direction draws anything: the bridge is not switching at all\r\n", .{});
+        return;
+    }
+    if (worst_sum * 10 < best_sum * 3) {
+        const pr = pairs[worst];
+        const src = ma[pr[0]];
+        const snk = ma[pr[1]];
+        if (src * 10 < best_sum and snk * 10 < best_sum) {
+            log_line("[sweep] PHASE {s} IS NOT IN THE CIRCUIT: it sources {d} mA and sinks {d} mA where the others carry {d} mA. Check the winding, its lead and the board terminal - a gate drive fault cannot kill both halves and leave sr1 clean.\r\n", .{
+                phase_names[worst], src, snk, best_sum / 2,
+            });
+        } else if (src < snk) {
+            log_line("[sweep] phase {s}: upper device never turns on ({d} mA sourcing vs {d} mA sinking). Check that FET, its gate resistor and the DRV output.\r\n", .{
+                phase_names[worst], src, snk,
+            });
+        } else {
+            log_line("[sweep] phase {s}: lower device never turns on ({d} mA sinking vs {d} mA sourcing). Check that FET, its gate resistor and the DRV output.\r\n", .{
+                phase_names[worst], snk, src,
+            });
+        }
     } else {
-        log_line("[sweep] all six directions are within 40% of each other: both halves of every leg are switching\r\n", .{});
+        log_line("[sweep] all six directions carry comparable current: both halves of every leg are switching\r\n", .{});
     }
 }
 
