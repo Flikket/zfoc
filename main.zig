@@ -169,6 +169,7 @@ const info = struct {
     var calib_post: [2]u16 = .{ 0, 0 };
     var drv_sr1: u16 = 0;
     var drv_sr2: u16 = 0;
+    var sweep: ?SweepPoint = null;
 };
 
 /// Derive the PWM period, the interrupt rate and the observer tuning from the
@@ -319,6 +320,19 @@ pub fn main() !void {
     clocks.delay_ms(50);
     info.calib_post = calibrate_current_offsets() orelse info.calib_pre orelse .{ 0, 0 };
     log_line("[boot] adc offsets (driver on): {d}/{d} counts\r\n", .{ info.calib_post[0], info.calib_post[1] });
+
+    // --- current path self test: measure the HF impedance of the motor and
+    // pick the injection that actually produces a visible ripple -------------
+    log_line("[boot] step 6b/7: current path sweep ...\r\n", .{});
+    adc_sweep();
+    if (info.sweep) |p| {
+        var cfg = observer_config(isr_hz);
+        cfg.inject_hz = p.hz;
+        // The observer asks for a phase voltage and inv_clarke({v, 0}) turns it
+        // into 1.5*v line to line; the sweep measured the line to line value.
+        cfg.inject_volts = p.volts_ab / 1.5;
+        observer = hfi.Observer.init(cfg);
+    }
 
     send_banner();
 
@@ -477,6 +491,8 @@ const gpiod_nfault: u32 = 1 << 2;
 
 /// ADC registers that tell whether the injected sequence is set up at all.
 const adc_cr2: usize = 0x08;
+const tim1_sr: usize = 0x04;
+const tim1_cc4if: u32 = 1 << 4;
 const adc_jsqr: usize = 0x38;
 
 
@@ -578,6 +594,164 @@ fn log_line(comptime fmt: []const u8, args: anytype) void {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Current path self test
+// ---------------------------------------------------------------------------
+//
+// HFI works or does not work because of one number: how much current the
+// injected voltage actually produces, i.e. the HF impedance of the motor,
+// 2*pi*f*L. Everything else (tuning, demodulation, PLL) is downstream of it
+// and cannot be judged from a log that only shows "0".
+//
+// So measure it: put a known sine across two phases with the control interrupt
+// still off, watch how far the raw counts of both shunts move, and print the
+// inductance that implies. Then pick the injection for HFI from what actually
+// worked, rather than from a guess.
+
+const SweepPoint = struct {
+    volts_ab: f32 = 0.0, // line to line amplitude
+    hz: f32 = 0.0,
+    lo_a: u16 = 0,
+    hi_a: u16 = 0,
+    lo_b: u16 = 0,
+    hi_b: u16 = 0,
+    misses: u32 = 0,
+
+    fn pp(self: SweepPoint) u32 {
+        const a = self.hi_a -| self.lo_a;
+        const b = self.hi_b -| self.lo_b;
+        return @max(a, b);
+    }
+
+    /// Peak phase current implied by the measured ripple.
+    fn amps_peak(self: SweepPoint) f32 {
+        const volts_per_count = adc_vref / adc_full_scale / (current_gain * shunt_ohm);
+        return @as(f32, @floatFromInt(self.pp())) * 0.5 * volts_per_count;
+    }
+
+    /// |Z| = 2*pi*f*L with the inductive part dominating at these frequencies.
+    fn henry(self: SweepPoint) f32 {
+        const i_pk = self.amps_peak();
+        if (i_pk <= 0.0 or self.hz <= 0.0) return 0.0;
+        return self.volts_ab / (hfi.tau * self.hz * i_pk);
+    }
+};
+
+/// Wait for the next TIM1 CC4 event, exactly the clock the control interrupt
+/// would run on. Returns false if the timer is not counting at all.
+fn tim1_take_cc4() bool {
+    var guard: u32 = 200_000;
+    while (mem_ld(tim1_base + tim1_sr) & tim1_cc4if == 0) {
+        guard -= 1;
+        if (guard == 0) return false;
+    }
+    const sr = mem_ld(tim1_base + tim1_sr);
+    mem_st(tim1_base + tim1_sr, sr & ~tim1_cc4if);
+    return true;
+}
+
+/// Bipolar PWM with the line voltage A-B = volts * cos(phase) by construction:
+/// the third phase stays at 50%, so the counts map straight onto a phase to
+/// phase voltage and the inductance falls out without any convention games.
+fn sweep_point(volts_ab: f32, hz: f32, ticks: u32) SweepPoint {
+    var p = SweepPoint{ .volts_ab = volts_ab, .hz = hz, .lo_a = 0xFFFF, .lo_b = 0xFFFF };
+    const dphase = hfi.tau * hz / isr_hz;
+    var phase: f32 = 0.0;
+    var t: u32 = 0;
+    while (t < ticks) : (t += 1) {
+        if (!tim1_take_cc4()) {
+            p.misses += 1;
+            break;
+        }
+        const c = hfi.sinCos(phase).c;
+        phase = hfi.wrapTau(phase + dphase);
+        const swing = 0.5 * volts_ab / vdc * c;
+        set_duty(.{ 0.5 + swing, 0.5 - swing, 0.5 });
+        const ra = adc_read_fast(adc1_base) orelse {
+            p.misses += 1;
+            break;
+        };
+        const rb = adc_read_fast(adc2_base) orelse {
+            p.misses += 1;
+            break;
+        };
+        p.lo_a = @min(p.lo_a, ra);
+        p.hi_a = @max(p.hi_a, ra);
+        p.lo_b = @min(p.lo_b, rb);
+        p.hi_b = @max(p.hi_b, rb);
+    }
+    set_duty(.{ 0.5, 0.5, 0.5 });
+    return p;
+}
+
+fn sweep_log(p: SweepPoint, tag: []const u8) void {
+    if (p.pp() < 2) {
+        log_line("[sweep] {s}{d} mV @ {d} Hz: ra {d}..{d} rb {d}..{d} - below one count\r\n", .{
+            tag,
+            @as(u32, @intFromFloat(p.volts_ab * 1000.0 + 0.5)),
+            @as(u32, @intFromFloat(p.hz)),
+            p.lo_a,
+            p.hi_a,
+            p.lo_b,
+            p.hi_b,
+        });
+        return;
+    }
+    log_line("[sweep] {s}{d} mV @ {d} Hz: ra {d}..{d} rb {d}..{d} = {d} mA pk -> L ~ {d} uH\r\n", .{
+        tag,
+        @as(u32, @intFromFloat(p.volts_ab * 1000.0 + 0.5)),
+        @as(u32, @intFromFloat(p.hz)),
+        p.lo_a,
+        p.hi_a,
+        p.lo_b,
+        p.hi_b,
+        @as(u32, @intFromFloat(p.amps_peak() * 1000.0 + 0.5)),
+        @as(u32, @intFromFloat(p.henry() * 1e6 + 0.5)),
+    });
+}
+
+/// Ripple that HFI can actually work with: 8 counts is ~0.3 A pk-pk and well
+/// clear of the quantisation.
+const sweep_min_pp: u32 = 8;
+
+fn adc_sweep() void {
+    const ticks: u32 = @intFromFloat(@max(isr_hz * 0.15, 200.0)); // 150 ms per point
+    const freqs = [_]f32{ 1000.0, 2000.0 };
+    const volts = [_]f32{ 0.5, 1.0, 2.0, 4.0 };
+
+    log_line("[sweep] measuring the current path, control interrupt still off\r\n", .{});
+    // Noise floor with the bridge parked at 50%: nothing switches, so any
+    // movement here is the ADC or the amplifier, not the motor.
+    sweep_log(sweep_point(0.0, 1000.0, ticks / 2), "rest: ");
+
+    var pick: ?SweepPoint = null;
+    for (freqs) |hz| {
+        for (volts) |v| {
+            const p = sweep_point(v, hz, ticks);
+            sweep_log(p, "");
+            // Prefer the highest frequency that shows a usable ripple (better
+            // SNR, further from the acoustically loud band), then the lowest
+            // voltage that gets there.
+            if (p.pp() >= sweep_min_pp) {
+                if (pick == null or hz > pick.?.hz) pick = p;
+                // Already visible at this frequency: do not poke the motor
+                // harder than it takes to see it.
+                break;
+            }
+        }
+    }
+
+    info.sweep = pick;
+    if (pick) |p| {
+        log_line("[sweep] HFI will use {d} mV line to line @ {d} Hz\r\n", .{
+            @as(u32, @intFromFloat(p.volts_ab * 1000.0 + 0.5)),
+            @as(u32, @intFromFloat(p.hz)),
+        });
+    } else {
+        log_line("[sweep] NOTHING visible up to 4 V: the phases carry no current or the shunts do not see it. Do not tune HFI yet.\r\n", .{});
+    }
+}
+
 /// Dump the hardware state that decides whether any current *can* flow: is the
 /// timer counting, is the bridge actually enabled (MOE plus both outputs of
 /// every half bridge), is the injected ADC sequence what we think it is.
@@ -637,12 +811,12 @@ fn send_current_hint() void {
 }
 
 fn send_banner() void {
-    var buf: [256]u8 = undefined;
+    var buf: [640]u8 = undefined;
     const pre = info.calib_pre orelse .{ 0, 0 };
     uart.blast(uart.USART2, std.fmt.bufPrint(&buf,
         \\=== zfoc HFI bring-up ===
         \\pwm arr {d} @ {d} Hz, vdc {d} V, current {d} x {d} uOhm = {d} mA/count
-        \\inject {d} mV @ {d} Hz, demod lpf {d} Hz, pll {d}/{d}
+        \\inject {d} mV line to line @ {d} Hz, demod lpf {d} Hz, pll {d}/{d}
         \\adc offsets: driver off {d}/{d}, driver on {d}/{d} counts
         \\drv8301: sr1={X} sr2={X}
         \\
@@ -653,11 +827,11 @@ fn send_banner() void {
         @as(u32, @intFromFloat(current_gain)),
         @as(u32, @intFromFloat(shunt_ohm * 1e6)),
         @as(u32, @intFromFloat(1000.0 * adc_vref / adc_full_scale / (current_gain * shunt_ohm))),
-        @as(u32, @intFromFloat(observer_config(isr_hz).inject_volts * 1000.0)),
-        @as(u32, @intFromFloat(observer_config(isr_hz).inject_hz)),
-        @as(u32, @intFromFloat(observer_config(isr_hz).demod_lpf_hz)),
-        @as(u32, @intFromFloat(observer_config(isr_hz).pll_kp)),
-        @as(u32, @intFromFloat(observer_config(isr_hz).pll_ki)),
+        @as(u32, @intFromFloat(observer.cfg.inject_volts * 1500.0)),
+        @as(u32, @intFromFloat(observer.cfg.inject_hz)),
+        @as(u32, @intFromFloat(observer.cfg.demod_lpf_hz)),
+        @as(u32, @intFromFloat(observer.cfg.pll_kp)),
+        @as(u32, @intFromFloat(observer.cfg.pll_ki)),
         pre[0],
         pre[1],
         info.calib_post[0],
