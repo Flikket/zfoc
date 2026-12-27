@@ -379,8 +379,8 @@ pub fn main() !void {
     var st_spread: u32 = 0;
     var st_err_max: i32 = 0;
     var st_hf_sum: u64 = 0;
-    var st_done = false;
-    const st_half: u32 = 1000; // frames before the verdict is taken seriously
+    // Every second window is judged: the pull in of the first one is skipped.
+    const st_half: u32 = 1000;
     while (true) {
         const frame = @atomicLoad(u32, &telemetry.frame, .acquire);
         if (frame == seen) {
@@ -399,7 +399,7 @@ pub fn main() !void {
 
         if (seen % banner_period == 0) send_banner();
 
-        if (!st_done) {
+        {
             const d10 = @atomicLoad(u32, &telemetry.angle_deg10, .monotonic) % 3600;
             const e = @atomicLoad(i32, &telemetry.err_milli, .monotonic);
             // The PLL needs time to pull in, so the first half of the window is
@@ -415,7 +415,6 @@ pub fn main() !void {
             st_hf_sum += @atomicLoad(u32, &telemetry.hf_ma, .monotonic);
             st_n += 1;
             if (st_n >= st_half * 2) {
-                st_done = true;
                 const hf_avg: u32 = @intCast(st_hf_sum / st_n);
                 const at = @atomicLoad(u32, &telemetry.angle_deg10, .monotonic) % 3600;
                 if (hf_avg < 5) {
@@ -425,7 +424,11 @@ pub fn main() !void {
                 } else {
                     log_line("[hfi] {d} frames: pos holds {d}.{d} deg within {d}.{d} deg, carrier {d} mA - tracking. Move the carriage by hand: pos must follow it\r\n", .{ st_n, at / 10, at % 10, st_spread / 10, st_spread % 10, hf_avg });
                 }
-                log_line("[hfi] err peaked at {d} (ratio, milli)\r\n", .{st_err_max});
+                log_line("[hfi] worst err {d} of 1000 (the clamp)\r\n", .{st_err_max});
+                st_n = 0;
+                st_spread = 0;
+                st_err_max = 0;
+                st_hf_sum = 0;
             }
         }
 
@@ -1266,7 +1269,7 @@ fn adc_sweep() void {
     // frequency used to read zero, and no amount of averaging fixes it.
     const v_hi: f32 = @min(11.0, fit.vth + 2.0 * fit.r);
     const v_lo = fit.vth + (v_hi - fit.vth) / 4.0;
-    const freqs = [_]f32{ 50.0, 100.0, 250.0 };
+    const freqs = [_]f32{ 100.0, 250.0, 500.0 };
     const volts = [_]f32{ v_lo, fit.vth + (v_hi - fit.vth) / 2.0, v_hi };
     log_line("[sweep] sine from {d} to {d} mV (vector), above the {d} mV knee\r\n", .{
         @as(u32, @intFromFloat(v_lo * 1000.0 + 0.5)),
@@ -1279,7 +1282,8 @@ fn adc_sweep() void {
         for (volts) |v| {
             const p = sweep_point(v, hz, 0.0, sweep_ticks);
             sweep_log(p);
-            if (p.amp_counts() >= sweep_min_amp) {
+            const shape_ok = p.amp_counts() * 4.0 >= @as(f32, @floatFromInt(p.pp_a));
+            if (p.amp_counts() >= sweep_min_amp and shape_ok) {
                 // Least excitation that produces a usable ripple, and at equal
                 // voltage the higher frequency (further from anything the rotor
                 // does, easier for the demodulator).
@@ -1294,9 +1298,11 @@ fn adc_sweep() void {
 
     info.sweep = pick;
     if (pick) |p| {
-        log_line("[sweep] HFI will use {d} mV @ {d} Hz\r\n", .{
+        log_line("[sweep] HFI will use {d} mV @ {d} Hz: fundamental {d} mA of {d} counts peak to peak\r\n", .{
             @as(u32, @intFromFloat(p.volts * 1000.0 + 0.5)),
             @as(u32, @intFromFloat(p.hz)),
+            milli(p.amps()),
+            p.pp_a,
         });
         const carrier_ma = milli(p.amps());
         if (carrier_ma > 700) {
@@ -1333,7 +1339,12 @@ fn refine_injection(base: SweepPoint) SweepPoint {
         v *= 0.75;
         if (v < 0.2) break;
         const p = sweep_point(v, base.hz, base.deg, sweep_ticks);
+        // A big raw swing is not a carrier. Near the knee the current is a
+        // spike train: three amps peak to peak with four hundred milliamps of
+        // fundamental, which demodulates into noise. A sine gives a fundamental
+        // of half the raw peak to peak, so ask for most of that.
         if (p.amp_counts() < 8.0) break;
+        if (p.amp_counts() * 4.0 < @as(f32, @floatFromInt(p.pp_a))) break;
         best = p;
     }
     return best;
