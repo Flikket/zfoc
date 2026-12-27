@@ -993,8 +993,7 @@ const DcAxis = struct {
 /// and shows up on channel A, beta drives B against C and shows up on channel B
 /// (as 0.866 of the beta current, from the inverse Clarke transform). So the two
 /// results together say *which* lead is not connected, not just "nothing works".
-fn dc_axis(volts: f32, axis: hfi.vec2, adc_base: usize, gain: f32) DcAxis {
-    const ticks: u32 = 800;
+fn dc_axis(volts: f32, axis: hfi.vec2, adc_base: usize, gain: f32, ticks: u32) DcAxis {
     const up = hfi.inv_clarke(.{ axis[0] * volts, axis[1] * volts });
     const dn = hfi.inv_clarke(.{ -axis[0] * volts, -axis[1] * volts });
     const p = dc_mean(.{ 0.5 + up[0] / vdc, 0.5 + up[1] / vdc, 0.5 + up[2] / vdc }, adc_base, ticks);
@@ -1023,8 +1022,8 @@ const DcTest = struct {
 
 fn dc_test(volts: f32) DcTest {
     const mv: u32 = @intFromFloat(volts * 1000.0 + 0.5);
-    const a = dc_axis(volts, .{ 1.0, 0.0 }, adc1_base, 1.0);
-    const b = dc_axis(volts, .{ 0.0, 1.0 }, adc2_base, @sqrt(3.0) / 2.0);
+    const a = dc_axis(volts, .{ 1.0, 0.0 }, adc1_base, 1.0, 800);
+    const b = dc_axis(volts, .{ 0.0, 1.0 }, adc2_base, @sqrt(3.0) / 2.0, 800);
     const a_ma = milli(a.amps);
     const b_ma = milli(b.amps);
 
@@ -1054,33 +1053,105 @@ fn dc_test(volts: f32) DcTest {
         .{ .ma = @intCast(@max(b_ma, 0)), .r = b.z };
 }
 
-/// Climb the voltage while the current stays modest. The same ladder is then
-/// safe on a 40 ohm hand wound winding (which needs volts before anything is
-/// visible) and on a 0.03 ohm one (which must not be taken past a fraction of a
-/// volt). Returns the winding resistance, or 0 if no voltage produced current.
-fn dc_ladder() f32 {
-    var v: f32 = 0.25;
-    var r: f32 = 0.0;
-    while (v <= 8.0 + 1e-3) : (v *= 2.0) {
-        const t = dc_test(v);
-        if (t.ma >= 20) r = t.r;
-        if (t.ma > 200) break;
+const IvPoint = struct {
+    v: f32,
+    amps: f32,
+};
+
+/// Straight line through the points above the knee: I = (V - V_th) / R. Two
+/// points are enough and they cannot be thrown off by the sub-count readings
+/// below the knee, which is where a least squares fit over everything would go.
+const IvFit = struct {
+    vth: f32 = 0.0,
+    r: f32 = 0.0,
+    /// Highest point of the run, so the caller knows it left the knee behind.
+    v_top: f32 = 0.0,
+    amps_top: f32 = 0.0,
+};
+
+fn iv_fit(pts: []const IvPoint) IvFit {
+    if (pts.len < 2) return .{};
+    const top = pts[pts.len - 1];
+    if (top.amps <= 0.0) return .{};
+    // the highest point that is at most half the top current
+    var lo = pts[0];
+    for (pts[0 .. pts.len - 1]) |p| {
+        if (p.amps <= top.amps * 0.5) lo = p;
     }
-    return r;
+    const di = top.amps - lo.amps;
+    const dv = top.v - lo.v;
+    if (di <= 0.0 or dv <= 0.0) return .{ .v_top = top.v, .amps_top = top.amps };
+    const r = dv / di;
+    return .{
+        .vth = @max(0.0, top.v - top.amps * r),
+        .r = r,
+        .v_top = top.v,
+        .amps_top = top.amps,
+    };
 }
 
-/// PA0 is set up as an output by the pin block but its level is never written,
-/// although the comment there claims it is driven high. On some DRV8301 boards a
-/// GPIO drives the amplifier's DC_CAL input, and DC_CAL shorts the two inputs
-/// together - the amplifiers then hold their offset (exactly mid-rail) no matter
-/// what the phases do, which is indistinguishable from "no current" in every
-/// other test. So: apply a DC step, flip PA0, apply it again. If the pin gates
-/// the amplifiers, one of the two levels shows current and the other does not.
+fn iv_print(name: []const u8, fit: IvFit) void {
+    if (fit.r <= 0.0) {
+        log_line("[sweep] iv {s}: no current at any voltage\r\n", .{name});
+        return;
+    }
+    const vt100: u32 = @intFromFloat(fit.vth * 100.0 + 0.5);
+    const r100: u32 = @intFromFloat(fit.r * 100.0 + 0.5);
+    const ma: u32 = @intCast(@max(milli(fit.amps_top), 0));
+    if (fit.vth < 0.3) {
+        log_line("[sweep] iv {s}: conducts from zero, slope {d}.{d:0>2} Ohm ({d} mA at {d} mV) - the bridge is switching\r\n", .{ name, r100 / 100, r100 % 100, ma, @as(u32, @intFromFloat(fit.v_top * 1000.0 + 0.5)) });
+    } else {
+        log_line("[sweep] iv {s}: dead zone {d}.{d:0>2} V, then {d}.{d:0>2} Ohm ({d} mA at {d} mV)\r\n", .{ name, vt100 / 100, vt100 % 100, r100 / 100, r100 % 100, ma, @as(u32, @intFromFloat(fit.v_top * 1000.0 + 0.5)) });
+    }
+}
+
+/// The winding is not a resistor. I(V) is the only honest way to see what is in
+/// the current path: a straight line through the origin is metal, a line that
+/// starts a volt off the origin is a junction - and a bridge whose low side
+/// never turns on conducts through its FETs' body diodes exactly like that.
+/// Returns the fit of whichever axis drew the most current.
+fn iv_scan() IvFit {
+    const volts = [_]f32{ 0.5, 1.0, 1.5, 2.0, 3.0, 4.0 };
+    var pa: [volts.len]IvPoint = undefined;
+    var pb: [volts.len]IvPoint = undefined;
+    var n: usize = 0;
+
+    for (volts) |v| {
+        // Short windows above 2 V: the current there is amps, and a DC step of
+        // that size shoves the carriage.
+        const ticks: u32 = if (v > 2.0) 400 else 800;
+        const a = dc_axis(v, .{ 1.0, 0.0 }, adc1_base, 1.0, ticks);
+        const b = dc_axis(v, .{ 0.0, 1.0 }, adc2_base, @sqrt(3.0) / 2.0, ticks);
+        pa[n] = .{ .v = v, .amps = a.amps };
+        pb[n] = .{ .v = v, .amps = b.amps };
+        n += 1;
+        log_line("[sweep] iv {d} mV: alpha {d} mA, beta {d} mA\r\n", .{
+            @as(u32, @intFromFloat(v * 1000.0 + 0.5)),
+            milli(a.amps),
+            milli(b.amps),
+        });
+        if (@max(a.amps, b.amps) > 2.5) {
+            log_line("[sweep] iv stopped: 2.5 A reached\r\n", .{});
+            break;
+        }
+    }
+    set_duty(.{ 0.5, 0.5, 0.5 });
+
+    const fa = iv_fit(pa[0..n]);
+    const fb = iv_fit(pb[0..n]);
+    iv_print("alpha", fa);
+    iv_print("beta", fb);
+    if (@max(fa.vth, fb.vth) > 0.3) {
+        log_line("[sweep] a dead zone means junctions in the path, not switching FETs: the bridge conducts through body diodes.\r\n", .{});
+    }
+    return if (fa.amps_top >= fb.amps_top) fa else fb;
+}
+
 fn probe_dc_cal_pin(volts: f32) void {
     const gpiopa_odr: usize = 0x40020014;
-    const low = dc_axis(volts, .{ 1.0, 0.0 }, adc1_base, 1.0);
+    const low = dc_axis(volts, .{ 1.0, 0.0 }, adc1_base, 1.0, 800);
     mem_st(gpiopa_odr, mem_ld(gpiopa_odr) | 1);
-    const high = dc_axis(volts, .{ 1.0, 0.0 }, adc1_base, 1.0);
+    const high = dc_axis(volts, .{ 1.0, 0.0 }, adc1_base, 1.0, 800);
     mem_st(gpiopa_odr, mem_ld(gpiopa_odr) & ~@as(u32, 1));
 
     const l_ma = milli(low.amps);
@@ -1129,20 +1200,23 @@ fn adc_sweep() void {
     // stopped at 2 V because the old log claimed 2 ohm and 512 mA; the DC step
     // says ~37 ohm, where 2 V is 80 mA, about two ADC counts, invisible in
     // every frequency at once.
-    const r = dc_ladder();
-    if (r == 0.0) {
-        log_line("[sweep] no DC current at any voltage up to 8 V: the phases are not connected to the bridge. Not a tuning problem.\r\n", .{});
+    const fit = iv_scan();
+    if (fit.r <= 0.0) {
+        log_line("[sweep] no DC current at any voltage: the phases are not connected to the bridge. Not a tuning problem.\r\n", .{});
         probe_dc_cal_pin(1.0);
         return;
     }
-    // Aim the sine at a few hundred milliamps, which is plenty of signal for
-    // the demodulator and still gentle on a thin winding.
-    const v_hi: f32 = @min(11.0, @max(1.0, 0.30 * r));
-    const freqs = [_]f32{ 50.0, 100.0, 250.0, 500.0 };
-    const volts = [_]f32{ v_hi / 4.0, v_hi / 2.0, v_hi };
-    log_line("[sweep] R {d} Ohm, so the sine goes up to {d} mV (vector)\r\n", .{
-        @as(u32, @intFromFloat(r + 0.5)),
+    // The sine has to clear the dead zone at its peak. A 1 V sine against a 1.2 V
+    // knee conducts for no part of the cycle at all, which is exactly why every
+    // frequency used to read zero, and no amount of averaging fixes it.
+    const v_hi: f32 = @min(11.0, fit.vth + 2.0 * fit.r);
+    const v_lo = fit.vth + (v_hi - fit.vth) / 4.0;
+    const freqs = [_]f32{ 50.0, 100.0, 250.0 };
+    const volts = [_]f32{ v_lo, fit.vth + (v_hi - fit.vth) / 2.0, v_hi };
+    log_line("[sweep] sine from {d} to {d} mV (vector), above the {d} mV knee\r\n", .{
+        @as(u32, @intFromFloat(v_lo * 1000.0 + 0.5)),
         @as(u32, @intFromFloat(v_hi * 1000.0 + 0.5)),
+        @as(u32, @intFromFloat(fit.vth * 1000.0 + 0.5)),
     });
 
     var pick: ?SweepPoint = null;
