@@ -729,20 +729,26 @@ fn sweep_point(volts_ab: f32, hz: f32, ticks: u32) SweepPoint {
     var phase: f32 = 0.0;
 
     while (n < ticks) : (n += 1) {
+        // A single missed timer or ADC event must not throw the whole point
+        // away - the demodulator does not care about a few holes - but a run of
+        // them means the hardware is not answering at all.
         if (!tim1_take_cc4()) {
             p.misses += 1;
-            break;
+            if (p.misses > 8) break;
+            continue;
         }
         const sc = hfi.sinCos(phase);
         const swing = 0.5 * volts_ab / vdc * sc.c;
         set_duty(.{ 0.5 + swing, 0.5 - swing, 0.5 });
         const ra = adc_read_fast(adc1_base) orelse {
             p.misses += 1;
-            break;
+            if (p.misses > 8) break;
+            continue;
         };
         const rb = adc_read_fast(adc2_base) orelse {
             p.misses += 1;
-            break;
+            if (p.misses > 8) break;
+            continue;
         };
         phase = hfi.wrapTau(phase + dphase);
 
@@ -774,8 +780,8 @@ fn sweep_point(volts_ab: f32, hz: f32, ticks: u32) SweepPoint {
 
 fn sweep_log(p: SweepPoint) void {
     var buf: [256]u8 = undefined;
-    if (p.misses > 0) {
-        log_line("[sweep] {d} mV @ {d} Hz: ABORTED, timer or ADC never answered ({d} misses)\r\n", .{
+    if (p.misses > 8) {
+        log_line("[sweep] {d} mV @ {d} Hz: ABORTED, timer or ADC stopped answering ({d} misses)\r\n", .{
             @as(u32, @intFromFloat(@max(p.volts_ab, 0.0) * 1000.0 + 0.5)),
             @as(u32, @intFromFloat(p.hz)),
             p.misses,
