@@ -895,6 +895,10 @@ const DcAxis = struct {
     z: f32 = 0.0,
     /// Current that flowed, amps.
     amps: f32 = 0.0,
+    /// Mean raw counts with +V and with -V: their absolute value says where the
+    /// shunt amplifier sits, which is how an unpowered amplifier looks.
+    plus: f32 = 0.0,
+    minus: f32 = 0.0,
 };
 
 /// One direction, first +then- the voltage, and the mean of the raw counts for
@@ -920,6 +924,8 @@ fn dc_axis(volts: f32, axis: hfi.vec2, adc_base: usize, gain: f32) DcAxis {
     return .{
         .z = if (amps > 1e-3) volts / amps else 0.0,
         .amps = amps,
+        .plus = p,
+        .minus = m,
     };
 }
 
@@ -930,18 +936,43 @@ fn dc_test(volts: f32) void {
     const a_ma = milli(a.amps);
     const b_ma = milli(b.amps);
 
+    const ap10: u32 = @intFromFloat(@max(a.plus, 0.0) * 10.0 + 0.5);
+    const am10: u32 = @intFromFloat(@max(a.minus, 0.0) * 10.0 + 0.5);
+    const bp10: u32 = @intFromFloat(@max(b.plus, 0.0) * 10.0 + 0.5);
+    const bm10: u32 = @intFromFloat(@max(b.minus, 0.0) * 10.0 + 0.5);
+
     if (a_ma < 20) {
-        log_line("[sweep] dc alpha {d} mV: {d} mA - OPEN: A against B and C carries no current\r\n", .{ mv, a_ma });
+        log_line("[sweep] dc alpha {d} mV: ra {d}.{d} / {d}.{d} = {d} mA - OPEN, A against B and C carries no current\r\n", .{ mv, ap10 / 10, ap10 % 10, am10 / 10, am10 % 10, a_ma });
     } else {
         const z10: u32 = @intFromFloat(a.z * 10.0 + 0.5);
-        log_line("[sweep] dc alpha {d} mV: {d} mA => R ~ {d}.{d} Ohm, A<->(B,C) is closed\r\n", .{ mv, a_ma, z10 / 10, z10 % 10 });
+        log_line("[sweep] dc alpha {d} mV: ra {d}.{d} / {d}.{d} = {d} mA => R ~ {d}.{d} Ohm, A<->(B,C) is closed\r\n", .{ mv, ap10 / 10, ap10 % 10, am10 / 10, am10 % 10, a_ma, z10 / 10, z10 % 10 });
     }
     if (b_ma < 20) {
-        log_line("[sweep] dc beta {d} mV: {d} mA - OPEN: B against C carries no current\r\n", .{ mv, b_ma });
+        log_line("[sweep] dc beta {d} mV: rb {d}.{d} / {d}.{d} = {d} mA - OPEN, B against C carries no current\r\n", .{ mv, bp10 / 10, bp10 % 10, bm10 / 10, bm10 % 10, b_ma });
     } else {
         const z10: u32 = @intFromFloat(b.z * 10.0 + 0.5);
-        log_line("[sweep] dc beta {d} mV: {d} mA => R ~ {d}.{d} Ohm, B<->C is closed\r\n", .{ mv, b_ma, z10 / 10, z10 % 10 });
+        log_line("[sweep] dc beta {d} mV: rb {d}.{d} / {d}.{d} = {d} mA => R ~ {d}.{d} Ohm, B<->C is closed\r\n", .{ mv, bp10 / 10, bp10 % 10, bm10 / 10, bm10 % 10, b_ma, z10 / 10, z10 % 10 });
     }
+}
+
+/// Everything needed to tell "no current because the phases are open" from "no
+/// current because the measurement is dead", on one line, right where the sweep
+/// gives up - so it cannot be missed when the log is copied by hand.
+fn sweep_report_hardware() void {
+    var buf: [256]u8 = undefined;
+    const sr1 = drv8301_cmd.transmit(0b1_0000_00000000001) orelse 0xDEAD;
+    const en_gate: u32 = if (mem_ld(gpiob_odr) & gpiob_engate != 0) 1 else 0;
+    const nf: u32 = if (mem_ld(gpiod_idr) & gpiod_nfault != 0) 1 else 0;
+    uart.blast(uart.USART2, std.fmt.bufPrint(&buf,
+        "[sweep] hw: shunts {d}/{d} counts (mid-rail 2048), en_gate {d}, nfault {d}, sr1 {X} (frame {d} fault {d} gvdd_uv {d} pvdd_uv {d})\r\n",
+        .{
+            info.calib_post[0],                              info.calib_post[1],
+            en_gate,                                         nf,
+            sr1,                                             (sr1 >> 15) & 1,
+            (sr1 >> 10) & 1,                                 (sr1 >> 9) & 1,
+            (sr1 >> 8) & 1,
+        },
+    ) catch "", uart_baud);
 }
 
 fn adc_sweep() void {
@@ -986,9 +1017,10 @@ fn adc_sweep() void {
         saliency_scan(p);
     } else {
         log_line("[sweep] NOTHING visible up to 2 V with a sine; checking with plain DC\r\n", .{});
+        sweep_report_hardware();
         dc_test(0.5);
         dc_test(1.0);
-        log_line("[sweep] if the DC step also shows nothing, the current path is open (motor, DC link, gate enable) - not a tuning problem.\r\n", .{});
+        log_line("[sweep] no DC current = the path is open, not mistuned. Shunts near 2048 mean the analog side is alive, so look past it: VM at the bridge, the three motor leads, the gate driver.\r\n", .{});
     }
 }
 
