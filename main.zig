@@ -1325,6 +1325,14 @@ fn phase_scan() void {
     } else {
         log_line("[sweep] all six directions carry comparable current: both halves of every leg are switching\r\n", .{});
     }
+
+    // One line that can be read (or pasted) on its own, in phase order.
+    log_line("[sweep] SUMMARY phase currents at {d} mV: A {d}/{d}, B {d}/{d}, C {d}/{d} mA (source/sink)\r\n", .{
+        @as(u32, @intFromFloat(volts * 1000.0 + 0.5)),
+        ma[0],  ma[3],
+        ma[2],  ma[5],
+        ma[4],  ma[1],
+    });
 }
 
 fn probe_dc_cal_pin(volts: f32) void {
