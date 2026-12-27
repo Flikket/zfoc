@@ -13,7 +13,20 @@ pub fn build(b: *std.Build) !void {
         }),
     } });
 
-    const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .ReleaseFast });
+    // ReleaseFast by default: the control interrupt has to fit in 25 us.
+    // Use -Ddebug=true to build an unoptimised image for gdb.
+    const debug = b.option(bool, "debug", "build without optimisations (gdb)") orelse false;
+    const optimize: std.builtin.OptimizeMode = if (debug) .Debug else .ReleaseFast;
+    const tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("hfi.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug, // safety checks on, tests have no deadline
+        }),
+    });
+    const run_tests = b.addRunArtifact(tests);
+    const test_step = b.step("test", "Run the HFI observer tests on the host");
+    test_step.dependOn(&run_tests.step);
 
     const elf = b.addExecutable(.{
         .name = exec_name,

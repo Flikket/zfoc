@@ -1,15 +1,86 @@
-const cm = @import("f405_2.zig");
+//! HFI (high frequency injection) position estimation bring-up firmware.
+//!
+//! Everything that is not needed for the position estimate is switched off:
+//! no open loop spinning, no current/torque control. The estimated electrical
+//! rotor angle is streamed out on USART2 (115200 8N1, PA2 = TX, PA3 = RX) at
+//! 100 Hz:
+//!
+//!     pos: 123.4 deg  err: -12  hf: 312 mA
+//!
+//!     pos  - estimated electrical angle, 0.0 .. 359.9 deg
+//!     err  - internal PLL error * 1000 (0 when locked, saturates at +-1000)
+//!     hf   - amplitude of the injected high frequency current
+//!
+//! The angle is known modulo 180 deg (see the comment in hfi.zig): rotating
+//! the shaft by hand should show a jump at +-180 deg, not a smooth 360.
+//!
+//! Interesting knobs live in `observer_cfg` below.
+
 const std = @import("std");
+const cm = @import("f405_2.zig");
+const hfi = @import("hfi.zig");
+
 comptime {
-    _ = cm;
+    _ = cm; // pulls in the vector table and reset_handler
 }
 
-pub fn main() !void {
-    init();
+// ---------------------------------------------------------------------------
+// Tunables
+// ---------------------------------------------------------------------------
 
-    @as(*u32, @ptrFromInt(0xE000ED88)).* |= 0x00F00000; // FPU Enable
-    @as(*u32, @ptrFromInt(0xE000E100)).* |= 1 << 27; // TIM1CC_IRQ Enable
-    @as(*u32, @ptrFromInt(0xE000E408)).* |= 2 << 28; // TIM1CC_IRQ Set priority
+/// TIM1 is centre aligned, PSC = 0, clocked from the 168 MHz APB2 timer
+/// clock, so one PWM period (and one control step) is 2*ARR/168e6 ~ 25 us,
+/// i.e. 40 kHz.
+const pwm_arr: u16 = 2100 - 1;
+
+/// DC bus voltage used to scale the phase voltages into PWM duties [V].
+/// The HFI observer does not need it to be exact (it only scales the
+/// amplitude of the injected current), but the closer the better.
+const vdc: f32 = 20.0;
+
+/// Current sense chain: i = (adc_volts - offset) / (gain * shunt).
+const adc_vref: f32 = 3.3;
+const adc_full_scale: f32 = 4096.0;
+const current_gain: f32 = 40.0; // DRV8301 amplifier gain
+const shunt_ohm: f32 = 0.0005; // 0.5 mOhm
+
+const observer_cfg = hfi.Config{
+    .sample_hz = 40_000.0,
+    .inject_hz = 1_000.0,
+    // 0.5 V at 1 kHz into ~120 uH is ~0.7 A of HF current. Raise it if `hf`
+    // in the UART frame is too small/noisy, lower it if the motor sings too
+    // loudly or gets warm while standing still.
+    .inject_volts = 0.5,
+    .demod_lpf_hz = 100.0,
+    .pll_kp = 250.0,
+    .pll_ki = 12_000.0,
+    .saliency_sign = 1.0,
+    .angle_trim = 0.0,
+};
+
+/// UART frame rate = 40 kHz / telemetry_div (400 -> 100 Hz).
+const telemetry_div: u32 = 400;
+
+// ---------------------------------------------------------------------------
+// Global state (filled by the TIM1 CC interrupt, read by main)
+// ---------------------------------------------------------------------------
+
+var observer = hfi.Observer.init(observer_cfg);
+var current_offset_v: [2]f32 = .{ 0.85, 0.85 };
+var isr_ticks: u32 = 0;
+
+const telemetry = struct {
+    /// Incremented by the ISR for every new frame, main loop polls it.
+    var frame: u32 = 0;
+    var angle_deg10: u32 = 0;
+    var err_milli: i32 = 0;
+    var hf_ma: u32 = 0;
+};
+
+pub fn main() !void {
+    init(); // 168 MHz clock tree
+
+    @as(*u32, @ptrFromInt(0xE000ED88)).* |= 0x00F00000; // FPU enable
 
     cm.RCC.AHB1ENR.GPIOAEN = 1;
     cm.RCC.AHB1ENR.GPIOBEN = 1;
@@ -21,44 +92,50 @@ pub fn main() !void {
     cm.RCC.APB2ENR.ADC1EN = 1;
     cm.RCC.APB2ENR.ADC2EN = 1;
 
-    cm.GPIOA.MODER.MODER0 = 1;
-    cm.GPIOB.MODER.MODER12 = 1;
-    cm.GPIOB.MODER.MODER2 = 1;
-    cm.GPIOD.MODER.MODER2 = 0;
+    // ADC clock: the register map has no ADCPRE field, so set it raw.
+    // PCLK2/4 = 21 MHz (the ADC is specified up to 36 MHz).
+    const rcc_cfgr: *volatile u32 = @ptrFromInt(0x40023808);
+    rcc_cfgr.* = (rcc_cfgr.* & ~@as(u32, 0b11 << 16)) | (@as(u32, 1) << 16);
 
-    // USART2 Init
+    // board specific pins kept from the original firmware: PA0 and PB2 are
+    // driven high, PD2 is the DRV8301 nFAULT input
+    cm.GPIOA.MODER.MODER0 = 0b01;
+    cm.GPIOB.MODER.MODER2 = 0b01;
+    cm.GPIOD.MODER.MODER2 = 0b00;
+    cm.GPIOB.ODR.ODR2 = 1;
+
+    // USART2 on PA2/PA3
     cm.GPIOA.MODER.MODER2 = 0b10;
     cm.GPIOA.MODER.MODER3 = 0b10;
     cm.GPIOA.AFRL.AFRL2 = 7;
     cm.GPIOA.AFRL.AFRL3 = 7;
     usart_init(cm.USART2, 42e+6, 115200);
 
-    // SPI3 init
+    // SPI3 (DRV8301) - PB12 is the enable pin, PC13 the chip select
+    cm.GPIOB.MODER.MODER12 = 0b01;
     cm.GPIOC.MODER.MODER10 = 0b10;
     cm.GPIOC.MODER.MODER11 = 0b10;
     cm.GPIOC.MODER.MODER12 = 0b10;
     cm.GPIOC.MODER.MODER13 = 0b01;
-    cm.GPIOB.OSPEEDR.OSPEEDR10 = 3;
-    cm.GPIOB.OSPEEDR.OSPEEDR11 = 3;
-    cm.GPIOB.OSPEEDR.OSPEEDR12 = 3;
-    cm.GPIOB.OSPEEDR.OSPEEDR13 = 3;
+    cm.GPIOC.OSPEEDR.OSPEEDR10 = 3;
+    cm.GPIOC.OSPEEDR.OSPEEDR11 = 3;
+    cm.GPIOC.OSPEEDR.OSPEEDR12 = 3;
+    cm.GPIOC.OSPEEDR.OSPEEDR13 = 3;
     cm.GPIOC.ODR.ODR13 = 1;
     cm.GPIOC.AFRH.AFRH10 = 6;
     cm.GPIOC.AFRH.AFRH11 = 6;
     cm.GPIOC.AFRH.AFRH12 = 6;
     spi_init(cm.SPI3);
 
-    // ADC1 Init
+    // Current sense inputs: PC0 -> ADC1 injected ch10, PC1 -> ADC2 injected ch11
     cm.GPIOC.MODER.MODER0 = 0b11;
     cm.GPIOC.PUPDR.PUPDR0 = 0b00;
     adc1_init();
-
-    // ADC2 Init
     cm.GPIOC.MODER.MODER1 = 0b11;
     cm.GPIOC.PUPDR.PUPDR1 = 0b00;
     adc2_init();
 
-    // TIM1 Init
+    // PWM outputs: TIM1 CH1/CH2/CH3 on PA8/PA9/PA10, CH1N..CH3N on PB13..PB15
     cm.GPIOA.MODER.MODER8 = 0b10;
     cm.GPIOA.MODER.MODER9 = 0b10;
     cm.GPIOA.MODER.MODER10 = 0b10;
@@ -77,282 +154,198 @@ pub fn main() !void {
     cm.GPIOB.AFRH.AFRH13 = 1;
     cm.GPIOB.AFRH.AFRH14 = 1;
     cm.GPIOB.AFRH.AFRH15 = 1;
-    //pwm_init();
+
     cm.RCC.APB2RSTR.TIM1RST = 1;
     cm.RCC.APB2RSTR.TIM1RST = 0;
-    adv_tim_init(cm.TIM1, 0, 2100 - 1);
+    adv_tim_init(cm.TIM1, 0, pwm_arr);
+    cm.TIM1.CR1.CEN = 1; // the ADC is triggered from TIM1 CC3, so start it now
 
-    cm.GPIOB.ODR.ODR2 = 1;
-    var utxb: [1000]u8 = @splat(0);
+    // --- gate driver is still disabled: measure the current sensor offsets --
+    // (the power stage is Hi-Z, so "zero current" is the offset)
+    const adc_ok = calibrate_current_offsets();
 
-    //_ = (drv8301_cmd{ .rw = .write, .addr = 2, .data = 0b00101110010 }).transmit();
-    // = (drv8301_cmd{ .rw = .write, .addr = 3, .data = 0b00000001000 }).transmit();
-    //cm.GPIOB.ODR.ODR2 = 0;
-    //_ = spi_transmit(cm.SPI3, 0b0_010_00101110010);
-    //cm.GPIOB.ODR.ODR2 = 1;
-    //_ = (drv8301_cmd{ .rw = .read, .addr = 1, .data = 0 }).transmit();
-
-    //while (true) {}
-
-    //_ = (drv8301_cmd{ .rw = .write, .addr = 3, .data = 1 }).transmit();
-
-    // DRV8301 Enable + Init
+    // --- DRV8301: enable + configure (SPI3) --------------------------------
     cm.GPIOB.ODR.ODR12 = 1;
-    for (0..100000) |_| {}
-    _ = drv8301_cmd.transmit(0b0_0010_00101111010);
-    _ = drv8301_cmd.transmit(0b0_0011_00000001000);
-    cm.TIM1.CR1.CEN = 1;
+    for (0..100_000) |_| {}
+    _ = drv8301_cmd.transmit(0b0_0010_00101111010); // control register 1
+    _ = drv8301_cmd.transmit(0b0_0011_00000001000); // control register 2
 
+    // --- from here on the HFI observer owns the inverter -------------------
+    // TIM1_CC is IRQ 27: NVIC_IPR[27] = 0xE000E400 + 27, bit 27 of ISER0
+    @as(*u8, @ptrFromInt(0xE000E41B)).* = 0x20; // priority
+    @as(*u32, @ptrFromInt(0xE000E100)).* |= 1 << 27; // enable
+
+    var buf: [256]u8 = @splat(0);
+    usart_transmit(cm.USART2, std.fmt.bufPrint(&buf,
+        \\
+        \\=== zfoc HFI bring-up ===
+        \\pwm: arr {d}, vdc {d} V, current gain {d} x {d} uOhm
+        \\inject: {d} mV @ {d} Hz, demod lpf {d} Hz
+        \\adc: {s}, offsets {d}.{d:0>3} V / {d}.{d:0>3} V
+        \\
+    , .{
+        pwm_arr,
+        @as(u32, @intFromFloat(vdc)),
+        @as(u32, @intFromFloat(current_gain)),
+        @as(u32, @intFromFloat(shunt_ohm * 1e6)),
+        @as(u32, @intFromFloat(observer_cfg.inject_volts * 1000.0)),
+        @as(u32, @intFromFloat(observer_cfg.inject_hz)),
+        @as(u32, @intFromFloat(observer_cfg.demod_lpf_hz)),
+        if (adc_ok) "ok" else "NO CONVERSION - check TIM1/ADC trigger",
+        @as(u32, @intFromFloat(current_offset_v[0])),
+        @as(u32, @intFromFloat(@mod(current_offset_v[0], 1.0) * 1000.0)),
+        @as(u32, @intFromFloat(current_offset_v[1])),
+        @as(u32, @intFromFloat(@mod(current_offset_v[1], 1.0) * 1000.0)),
+    }) catch "");
+
+    // --- telemetry loop ----------------------------------------------------
+    var seen: u32 = 0;
+    var idle: u32 = 0;
     while (true) {
-        //usart_transmit(cm.USART2, try std.fmt.bufPrint(&utxb, "spi3-sr: [{any}]\n", .{cm.SPI3.SR}));
-        //usart_transmit(cm.USART2, try std.fmt.bufPrint(&utxb, "sr1: [{X}]\n", .{(drv8301_cmd{ .rw = .read, .addr = 0, .data = 0 }).transmit()}));
-        //usart_transmit(cm.USART2, try std.fmt.bufPrint(&utxb, "sr1: [{X}]\n", .{drv8301_cmd.transmit(0b1_0000_00000000001)}));
-        //usart_transmit(cm.USART2, try std.fmt.bufPrint(&utxb, "sr2: [{X}]\n", .{drv8301_cmd.transmit(0b1_0001_00000000010)}));
-        //usart_transmit(cm.USART2, try std.fmt.bufPrint(&utxb, "cr1: [{X}]\n", .{drv8301_cmd.transmit(0b1_0010_00000000011)}));
-        //usart_transmit(cm.USART2, try std.fmt.bufPrint(&utxb, "cr2: [{X}]\n", .{drv8301_cmd.transmit(0b1_0011_00000000100)}));
-        //usart_transmit(cm.USART2, try std.fmt.bufPrint(&utxb, "cr1: [{X}]\n", .{(drv8301_cmd{ .rw = .read, .addr = 2, .data = 0 }).transmit()}));
-        //usart_transmit(cm.USART2, try std.fmt.bufPrint(&utxb, "cr2: [{X}]\n", .{(drv8301_cmd{ .rw = .read, .addr = 3, .data = 0 }).transmit()}));
-        //usart_transmit(cm.USART2, try std.fmt.bufPrint(&utxb, "nfault: [{X}]\n\n", .{cm.GPIOD.IDR.IDR2}));
-        //usart_transmit(cm.USART2, try std.fmt.bufPrint(&utxb, "GATE_EN: [{X}]\n\n", .{cm.GPIOB.ODR.ODR12}));
-        //usart_transmit(cm.USART2, try std.fmt.bufPrint(&utxb, "TIM1: [{any} {any} {any}]\n\n", .{ cm.TIM1.CNT.CNT, cm.TIM1.ARR.ARR, cm.TIM1.SR }));
-        //var delay: u32 = 10000;
-
-        while (phase < std.math.pi * 2 * 6) {
-            //const a_duty, const b_duty, const c_duty = spwm(phase, 0.1, cm.TIM1.ARR.ARR);
-            //_ = svpwm(.{ 1, 2, 3 }, 123, 444);
-
-            //usart_transmit(cm.USART2, try std.fmt.bufPrint(&utxb, "{}\t{}\t{}\n", .{ cm.TIM1.CCR1.CCR1, cm.TIM1.CCR2.CCR2, cm.TIM1.CCR3.CCR3 }));
-            //usart_transmit(cm.USART2, try std.fmt.bufPrint(&utxb, "{}\n", .{@as(i32, @round(e * 1000))}));
-            //usart_transmit(cm.USART2, try std.fmt.bufPrint(&utxb, "angle: {}\n", .{@as(i32, @round(phase * 180.0 / std.math.pi))}));
-            //usart_transmit(cm.USART2, try std.fmt.bufPrint(&utxb, "{}\t{}\n", .{ adc1_read(), adc2_read() }));
-            //phase += @as(f32, 4.0 * std.math.pi / 180.0);
-
-            for (0..5000) |_| {}
-            //delay -= 100;
+        const frame = @atomicLoad(u32, &telemetry.frame, .acquire);
+        if (frame == seen) {
+            idle +%= 1;
+            // nothing from the control interrupt: say so once, it is the most
+            // likely bring-up failure (no IRQ, no ADC trigger, ...)
+            if (idle == 20_000_000)
+                usart_transmit(cm.USART2, "no TIM1_CC interrupt / no telemetry\n");
+            continue;
         }
-        cm.GPIOB.ODR.ODR12 = 0;
-        while (true) {}
+        seen = frame;
+        idle = 0;
 
-        for (0..1000000) |_| {}
+        const deg10 = @atomicLoad(u32, &telemetry.angle_deg10, .monotonic) % 3600;
+        const err = @atomicLoad(i32, &telemetry.err_milli, .monotonic);
+        const hf_ma = @atomicLoad(u32, &telemetry.hf_ma, .monotonic);
 
-        while (phase > 0) {
-            const a_duty, const b_duty, const c_duty = spwm(phase, 0.1, cm.TIM1.ARR.ARR);
-            adv_tim_set_duty(cm.TIM1, a_duty, b_duty, c_duty);
-            //usart_transmit(cm.USART2, try std.fmt.bufPrint(&utxb, "a: {} b: {} c: {}\n", .{ a_duty, b_duty, c_duty }));
-            //usart_transmit(cm.USART2, try std.fmt.bufPrint(&utxb, "angle: {}\n", .{@as(i32, @round(phase * 180.0 / std.math.pi))}));
-            usart_transmit(cm.USART2, try std.fmt.bufPrint(&utxb, "{}\t{}\n", .{ adc1_read(), adc2_read() }));
-            phase -= @as(f32, 8.0 * std.math.pi / 180.0);
-
-            for (0..10000) |_| {}
-            //delay -= 100;
-        }
-
-        cm.TIM1.CR1.CEN = 0;
-        while (true) {}
+        usart_transmit(cm.USART2, std.fmt.bufPrint(&buf,
+            "pos: {d}.{d} deg  err: {d}  hf: {d} mA\n",
+            .{ deg10 / 10, deg10 % 10, err, hf_ma },
+        ) catch "");
     }
 }
 
-var phase: f32 = 0;
-var dv: f32 = 0;
-var qv: f32 = 0;
-const v_inj = 1;
-var inj_dir: enum(u1) { add, sub } = .add;
-var iq_hf: f32 = 0;
-var id_hf: f32 = 0;
-var e: f32 = 0;
-//40khz irq
-const state = struct {
-    var count: usize = 0;
-    var lpf_d: iir_filter = .init(150, 5000);
-    var lpf_q: iir_filter = .init(150, 5000);
-    var lpf_e: iir_filter = .init(50, 5000);
-    var pi_di: pi_reg = .init(0.03, 1, 1.0 / 5000.0);
-    var pi_qi: pi_reg = .init(0.03, 1, 1.0 / 5000.0);
-};
-var pbuf: [100]u8 = @splat(0);
+// ---------------------------------------------------------------------------
+// Control interrupt: one call per PWM period (40 kHz)
+// ---------------------------------------------------------------------------
+
 pub fn tim1cc_handler() void {
-    if (cm.TIM1.SR.CC4IF == 1) {
-        cm.TIM1.SR.CC4IF = 0;
-        state.count += 1;
-        state.count = state.count % 256;
+    if (cm.TIM1.SR.CC4IF != 1) return;
+    cm.TIM1.SR.CC4IF = 0;
 
-        if (state.count % 8 == 0) {
-            const va: f32 = 3.3 * (@as(f32, @floatFromInt(adc1_read())) / 4096.0);
-            const vb: f32 = 3.3 * (@as(f32, @floatFromInt(adc2_read())) / 4096.0);
-            const ia = (va - 0.85) / (40.0 * 0.0005);
-            const ib = (vb - 0.85) / (40.0 * 0.0005);
-            const d, const q = park(clarkeAB(.{ ia, ib }), phase);
-            const dv_filtered = state.lpf_d.update(d);
-            const qv_filtered = state.lpf_q.update(q);
+    // measured phase currents (ADC1 -> A, ADC2 -> B)
+    const ia = adc_to_amps(adc1_read(), current_offset_v[0]);
+    const ib = adc_to_amps(adc2_read(), current_offset_v[1]);
 
-            dv = state.pi_di.update(0.0 - dv_filtered);
-            qv = state.pi_di.update(5.0 - qv_filtered);
+    // HFI observer: infer the rotor position, return the voltages to apply
+    const v_abc = observer.step(ia, ib);
+    set_duty(hfi.svpwm(v_abc, vdc));
 
-            iq_hf = ia;
-            id_hf = ib;
-            //e = switch (inj_dir) {
-            //    .add => state.lpf_e.update(iq_hf),
-            //    .sub => state.lpf_e.update(-iq_hf),
-            //};
-        }
-        if (state.count % 32 == 0) usart_transmit(cm.USART2, std.fmt.bufPrint(&pbuf, "{}\t{}\n", .{ @as(i32, @round(iq_hf * 1000)), @as(i32, @round(id_hf * 1000)) }) catch "");
-        if (state.count % 32 == 0) {
-            inj_dir = @enumFromInt(1 - @intFromEnum(inj_dir));
-        }
-
-        if (state.count % 2 == 0) {
-            dv = 0;
-            qv = 5;
-            const d_inj = switch (inj_dir) {
-                .add => dv + v_inj,
-                .sub => dv - v_inj,
-            };
-            dv = 0;
-            const a_duty, const b_duty, const c_duty = svpwm(inv_clarke(inv_park(.{ d_inj, qv }, phase)), 20.0, cm.TIM1.ARR.ARR);
-            adv_tim_set_duty(cm.TIM1, a_duty, b_duty, c_duty);
-        }
-
-        phase += @as(f32, 0.1 * std.math.pi / 180.0);
-    }
+    isr_ticks +%= 1;
+    if (isr_ticks % telemetry_div == 0) publish_telemetry();
 }
+
+fn publish_telemetry() void {
+    // @round is a soft-float call on a Cortex-M4F, x + 0.5 is enough here
+    const deg10: u32 = @intFromFloat(observer.angleDeg() * 10.0 + 0.5);
+    @atomicStore(u32, &telemetry.angle_deg10, deg10, .monotonic);
+    @atomicStore(i32, &telemetry.err_milli, @intFromFloat(observer.err * 1000.0), .monotonic);
+    @atomicStore(u32, &telemetry.hf_ma, @intFromFloat(observer.mag * 1000.0 + 0.5), .monotonic);
+    _ = @atomicRmw(u32, &telemetry.frame, .Add, 1, .release);
+}
+
+fn adc_to_amps(count: u16, offset_v: f32) f32 {
+    const volts = adc_vref * @as(f32, @floatFromInt(count)) / adc_full_scale;
+    return (volts - offset_v) / (current_gain * shunt_ohm);
+}
+
+fn set_duty(duties: hfi.vec3) void {
+    adv_tim_set_duty(cm.TIM1, duty_count(duties[0]), duty_count(duties[1]), duty_count(duties[2]));
+}
+
+fn duty_count(duty: f32) u16 {
+    // Keep a couple of counts away from 0% and 100%: the ADC trigger is the
+    // CC3 compare event, with a compare value of exactly ARR (100%) or 0 it
+    // would never come and adc_read() would block forever.
+    const arr: f32 = @floatFromInt(pwm_arr);
+    return @intFromFloat(std.math.clamp(duty * arr + 0.5, 2.0, arr - 2.0));
+}
+
+/// Average the two injected ADC channels while the power stage is disabled.
+/// Returns false if the ADC never converted (wrong trigger, clock, ...).
+fn calibrate_current_offsets() bool {
+    const samples = 512;
+    var sum: [2]u32 = .{ 0, 0 };
+    for (0..samples) |_| {
+        const a = adc_read_timeout(cm.ADC1) orelse return false;
+        const b = adc_read_timeout(cm.ADC2) orelse return false;
+        sum[0] += a;
+        sum[1] += b;
+    }
+    current_offset_v = .{
+        adc_vref * @as(f32, @floatFromInt(sum[0])) / @as(f32, @floatFromInt(samples)) / adc_full_scale,
+        adc_vref * @as(f32, @floatFromInt(sum[1])) / @as(f32, @floatFromInt(samples)) / adc_full_scale,
+    };
+    return sum[0] != 0 and sum[1] != 0;
+}
+
+/// Bounded version of adc_read(): ~1 ms of waiting at 168 MHz.
+fn adc_read_timeout(adc: type) ?u16 {
+    var timeout: u32 = 40_000;
+    while (adc.SR.JEOC == 0) {
+        timeout -= 1;
+        if (timeout == 0) return null;
+    }
+    adc.SR.JEOC = 0;
+    return adc.JDR1.JDATA;
+}
+
+// ---------------------------------------------------------------------------
+// DRV8301 (SPI3)
+// ---------------------------------------------------------------------------
 
 const drv8301_cmd = packed struct(u16) {
-    rw: enum(u1) { read = 1, write = 0 },
-    addr: u4,
-    data: u11,
+    rw: enum(u1) { read = 1, write = 0 } = .write,
+    addr: u4 = 0,
+    data: u11 = 0,
 
-    pub fn transmit(frame: u16) u16 {
+    fn transmit(frame: u16) u16 {
         cm.GPIOC.BSRR.BR13 = 1;
-        //const frame: u16 = 0b1001100000000000;
         _ = spi_transmit(cm.SPI3, frame);
         cm.GPIOC.BSRR.BS13 = 1;
         cm.GPIOC.BSRR.BR13 = 1;
         const x = spi_transmit(cm.SPI3, 0xFFFF);
         cm.GPIOC.BSRR.BS13 = 1;
-
-        //cm.GPIOC.BSRR.BR13 = 1;
-        //const y = spi_transmit(cm.SPI3, frame);
-        //cm.GPIOC.BSRR.BS13 = 1;
-        //_ = y;
         return x;
     }
 };
 
-const iir_filter = struct {
-    y: f32,
-    a: f32,
-
-    fn init(cutoff_hz: f32, sample_hz: f32) @This() {
-        return .{
-            .y = 0.0,
-            .a = 1.0 - @exp(-2.0 * std.math.pi * cutoff_hz / sample_hz),
-        };
-    }
-
-    fn update(self: *@This(), input: f32) f32 {
-        self.y += self.a * (input - self.y);
-        return self.y;
-    }
-};
-
-const pi_reg = struct {
-    kp: f32,
-    ki: f32,
-    dt: f32,
-    integral: f32,
-
-    fn init(kp: f32, ki: f32, dt: f32) @This() {
-        return .{ .kp = kp, .ki = ki, .dt = dt, .integral = 0.0 };
-    }
-
-    fn update(self: *@This(), err: f32) f32 {
-        self.integral = err * self.dt;
-        const output = self.kp * err + self.ki * self.integral;
-        return output;
-    }
-};
-
-const vec2 = @Vector(2, f32);
-const vec3 = @Vector(3, f32);
-
-fn clarkeAB(AB: vec2) vec2 {
-    const A, const B = AB;
-    return .{ A, (1.0 / @sqrt(3.0)) * (A + 2.0 * B) };
+fn spi_init(spi: type) void {
+    spi.CR1.* = @bitCast(@as(u32, 0));
+    spi.CR2.* = @bitCast(@as(u32, 0));
+    spi.CR1.MSTR = 1;
+    spi.CR1.SSM = 1;
+    spi.CR1.SSI = 1;
+    spi.CR1.CPOL = 0;
+    spi.CR1.CPHA = 1;
+    spi.CR1.DFF = 1;
+    spi.CR1.LSBFIRST = 0;
+    spi.CR1.BR = 0b111;
+    spi.CR1.SPE = 1;
 }
 
-fn clarkeAC(AC: vec2) vec2 {
-    return clarkeAB(.{ AC[0], -AC[0] - AC[1] });
+fn spi_transmit(spi: type, tx: u16) u16 {
+    while (spi.SR.TXE == 0) {}
+    spi.DR.DR = tx;
+    while (spi.SR.BSY == 1) {}
+    while (spi.SR.RXNE == 0) {}
+    return spi.DR.*.DR;
 }
 
-fn clarkeBC(BC: vec2) vec2 {
-    return clarkeAB(.{ -BC[0] - BC[1], BC[0] });
-}
-
-fn inv_clarke(ab: vec2) vec3 {
-    const a, const b = ab;
-    const B = (-0.5) * a + (@sqrt(3.0) / 2.0) * b;
-    const C = (-0.5) * a - (@sqrt(3.0) / 2.0) * b;
-    return .{ a, B, C };
-}
-
-fn park(ab: vec2, theta: f32) vec2 {
-    const a, const b = ab;
-    const st: f32 = @sin(theta);
-    const ct: f32 = @cos(theta);
-    return .{ (b * st + a * ct), (b * ct - a * st) };
-}
-
-fn inv_park(dq: vec2, theta: f32) vec2 {
-    const d, const q = dq;
-    const st, const ct = .{ @sin(theta), @cos(theta) };
-    return .{ (d * ct - q * st), (d * st + q * ct) };
-}
-
-fn svpwm(ABC: vec3, vdc: f32, mul: u16) @Vector(3, u16) {
-    const common = (@reduce(.Max, ABC) + @reduce(.Min, ABC)) * (-0.5);
-    const duties = std.math.clamp(
-        @mulAdd(vec3, ABC + @as(vec3, @splat(common)), @splat(1 / vdc), @splat(0.5)),
-        @as(vec3, @splat(0.0)),
-        @as(vec3, @splat(1.0)),
-    );
-    return @round(@as(vec3, @splat(@floatFromInt(mul))) * duties);
-}
-
-fn _svpwm(ABC: vec3, vdc: f32) vec3 {
-    const A, const B, const C = ABC;
-    const inv_vdc = 1 / vdc;
-
-    const max = @max(A, B, C);
-    const min = @min(A, B, C);
-    const common = (-0.5) * (max + min);
-
-    return .{
-        @min(@max(0.5 + inv_vdc * (A + common), 0.0), 1.0),
-        @min(@max(0.5 + inv_vdc * (B + common), 0.0), 1.0),
-        @min(@max(0.5 + inv_vdc * (C + common), 0.0), 1.0),
-    };
-}
-
-fn spwm(theta: f32, mod: f32, mul: u16) @Vector(3, u16) {
-    const offset_sin: comptime_float = @sin(2.0 * std.math.pi / 3.0);
-    const offset_cos: comptime_float = @cos(2.0 * std.math.pi / 3.0);
-
-    const phase_sin: f32 = @sin(theta);
-    const phase_cos: f32 = @cos(theta);
-
-    const spco = phase_sin * offset_cos;
-    const cpso = phase_cos * offset_sin;
-
-    const a_up = phase_sin * mod * 0.5 + 0.5;
-    const b_up = (spco + cpso) * mod * 0.5 + 0.5;
-    const c_up = (spco - cpso) * mod * 0.5 + 0.5;
-
-    return .{
-        @round(mul * a_up),
-        @round(mul * b_up),
-        @round(mul * c_up),
-    };
-}
+// ---------------------------------------------------------------------------
+// ADC (injected, hardware triggered by TIM1_CC3, one conversion per PWM
+// period in parallel with the PWM ripple peak)
+// ---------------------------------------------------------------------------
 
 fn adc1_init() void {
     const adc = cm.ADC1;
@@ -394,10 +387,13 @@ fn adc2_read() u16 {
     return adc.JDR1.JDATA;
 }
 
+// ---------------------------------------------------------------------------
+// TIM1 (centre aligned, 3 complementary pairs, CC4 interrupt at 40 kHz)
+// ---------------------------------------------------------------------------
+
 fn adv_tim_init(tim: type, psc: u16, arr: u16) void {
-    //var buf: [500]u8 = @splat(0);
     tim.CR1.ARPE = 1;
-    tim.CR1.CMS = 2;
+    tim.CR1.CMS = 2; // centre aligned, compare flags set while counting up
     tim.CR1.URS = 1;
 
     tim.CR2.MMS = 0b111;
@@ -407,35 +403,27 @@ fn adv_tim_init(tim: type, psc: u16, arr: u16) void {
     tim.CCMR1_Output.OC1M = 0b110;
     tim.CCMR1_Output.OC2M = 0b110;
     tim.CCMR2_Output.OC3M = 0b110;
-    tim.CCMR2_Output.OC3M = 0b110;
     tim.CCMR2_Output.OC4M = 0b110;
     tim.CCMR1_Output.OC1PE = 1;
     tim.CCMR1_Output.OC2PE = 1;
     tim.CCMR2_Output.OC3PE = 1;
     tim.CCMR2_Output.OC4PE = 1;
     tim.CCER.CC1E = 1;
-    //tim.CCER.CC1NE = 1;
     tim.CCER.CC2E = 1;
-    //tim.CCER.CC2NE = 1;
     tim.CCER.CC3E = 1;
-    //tim.CCER.CC3NE = 1;
-    //tim.CCER.CC4E = 1;
+
     tim.CNT.CNT = 0;
     tim.PSC.PSC = psc;
     tim.ARR.ARR = arr;
-    tim.CCR1.CCR1 = 0;
-    tim.CCR2.CCR2 = 0;
-    tim.CCR3.CCR3 = 0;
+    tim.CCR1.CCR1 = arr / 2;
+    tim.CCR2.CCR2 = arr / 2;
+    tim.CCR3.CCR3 = arr / 2;
     tim.CCR4.CCR4 = arr - 1;
     tim.BDTR.* = @bitCast(@as(u32, 0b0_1_0_0_0_0_00_00011001));
 
-    //usart_transmit(cm.USART2, std.fmt.bufPrint(&buf, "TIM1+Init BDTR: [{any}]\n\n", .{cm.TIM1.BDTR}) catch "err!\n\n");
     tim.SR.* = @bitCast(@as(u32, 0));
     tim.EGR.UG = 1;
-
     tim.BDTR.MOE = 1;
-    //usart_transmit(cm.USART2, std.fmt.bufPrint(&buf, "TIM1+Init SR: [{any}]\n\n", .{cm.TIM1.SR}) catch "err!\n\n");
-    //usart_transmit(cm.USART2, std.fmt.bufPrint(&buf, "TIM1+Init BDTR: [{any}]\n\n", .{cm.TIM1.BDTR}) catch "err!\n\n");
 }
 
 fn adv_tim_set_duty(tim: type, a_cnt: u16, b_cnt: u16, c_cnt: u16) void {
@@ -444,28 +432,9 @@ fn adv_tim_set_duty(tim: type, a_cnt: u16, b_cnt: u16, c_cnt: u16) void {
     tim.CCR3.CCR3 = c_cnt;
 }
 
-fn spi_init(spi: type) void {
-    spi.CR1.* = @bitCast(@as(u32, 0));
-    spi.CR2.* = @bitCast(@as(u32, 0));
-    spi.CR1.BR = 0b101;
-    spi.CR1.MSTR = 1;
-    spi.CR1.SSM = 1;
-    spi.CR1.SSI = 1;
-    spi.CR1.CPOL = 0;
-    spi.CR1.CPHA = 1;
-    spi.CR1.DFF = 1;
-    spi.CR1.LSBFIRST = 0;
-    spi.CR1.BR = 0b111;
-    spi.CR1.SPE = 1;
-}
-
-fn spi_transmit(spi: type, tx: u16) u16 {
-    while (spi.SR.TXE == 0) {}
-    spi.DR.DR = tx;
-    while (spi.SR.BSY == 1) {}
-    while (spi.SR.RXNE == 0) {}
-    return spi.DR.*.DR;
-}
+// ---------------------------------------------------------------------------
+// USART
+// ---------------------------------------------------------------------------
 
 fn usart_init(usart: type, freq_ck: comptime_float, baud: comptime_float) void {
     const brr = freq_ck / baud / 16.0;
@@ -487,8 +456,11 @@ fn usart_transmit(usart: type, buf: []const u8) void {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Clock tree: HSE 8 MHz -> PLL -> 168 MHz
+// ---------------------------------------------------------------------------
+
 fn init() void {
-    // 168 Mhz
     const m = 8;
     const n = 336;
     const p = 2;

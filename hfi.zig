@@ -1,0 +1,501 @@
+//! High-frequency signal injection (HFI) rotor position observer.
+//!
+//! This module is pure math: it does not touch any hardware, so it can be
+//! unit tested on the host (`zig build test` runs the observer against a
+//! simulated salient PMSM, see the tests at the bottom of the file).
+//!
+//! # How it works
+//!
+//! A small high frequency voltage vector is injected along the *estimated*
+//! d-axis (pulsating injection):
+//!
+//!     v_d^ = V_h * cos(w_h*t)      v_q^ = 0
+//!
+//! For a machine that is inductive at that frequency (w_h*L >> R) the current
+//! that comes back, written in the estimated frame, is
+//!
+//!     i_d^ = (V_h/(2*w_h)) * [ S + D*cos(2*dTh) ] * sin(w_h*t)
+//!     i_q^ = (V_h/(2*w_h)) *      D*sin(2*dTh)    * sin(w_h*t)
+//!
+//! with dTh = theta_true - theta_est, S = 1/Ld + 1/Lq, D = 1/Ld - 1/Lq.
+//!
+//! Synchronous demodulation (multiply by sin(w_h*t), which is in quadrature
+//! with the injected cos()) followed by a low pass filter gives
+//!
+//!     demod_d = C*(S + D*cos(2*dTh))        demod_q = C*D*sin(2*dTh)
+//!     C = V_h/(4*w_h)
+//!
+//! `demod_d` carries a large rotor independent term (the carrier, C*S) on top
+//! of the useful modulation, and it is always positive (S > |D|), so it is
+//! used as the normalising scale and the PLL is fed
+//!
+//!     err = saliency_sign * demod_q / demod_d = D*sin(2*dTh) / (S + D*cos(2*dTh))
+//!
+//! which is ~ (2*D/S)*dTh around lock. V_h, w_h and the current sensor gain
+//! cancel out of this expression, only the saliency ratio D/S of the motor
+//! (i.e. the loop gain) is left, hence `saliency_sign`.
+//!
+//! A tracking PLL (integrating err into speed, then into angle) locks
+//! theta_est onto theta_true. Because the error is a function of 2*dTh the
+//! observer cannot tell the north pole from the south pole (theta and theta+pi
+//! are both stable). Resolving that needs a separate polarity test (a short
+//! +/- pulse that saturates the core); until then the reported angle is known
+//! modulo pi.
+//!
+//! DC offsets of the current sensors and the fundamental current do not bias
+//! the result: after multiplication by sin(w_h*t) they are zero mean and the
+//! low pass filters remove them (they do not even reach the demodulator
+//! output, unlike with a rotating injection).
+
+const std = @import("std");
+
+pub const vec2 = @Vector(2, f32);
+pub const vec3 = @Vector(3, f32);
+
+pub const tau = 2.0 * std.math.pi;
+
+/// Wrap an angle into [0, tau). Deliberately loop based (no @floor): this is
+/// called from the 40 kHz interrupt and floorf is a soft-float call on a
+/// Cortex-M4F. The inputs are always within a couple of turns, so the loops
+/// run at most once or twice.
+pub inline fn wrapTau(a: f32) f32 {
+    var r = a;
+    while (r >= tau) r -= tau;
+    while (r < 0.0) r += tau;
+    return r;
+}
+
+/// Wrap an angle into [-pi, pi).
+pub fn wrapPi(a: f32) f32 {
+    return a - tau * @round(a / tau);
+}
+
+pub const SinCos = struct { s: f32, c: f32 };
+
+/// Fast single precision sin/cos (quadrant reduction + minimax polynomial,
+/// cephes coefficients, ~1e-7 absolute error).
+///
+/// The builtin `@sin`/`@cos` on f32 reduce the range and evaluate the
+/// polynomial in *f64* (see compiler_rt/trig.zig), which is soft-float on a
+/// Cortex-M4F and costs thousands of cycles - far too slow for the 40 kHz
+/// interrupt. This version is ~30 cycles.
+pub inline fn sinCos(x: f32) SinCos {
+    const pio2: f32 = 1.5707963267948966;
+    const two_over_pi: f32 = 0.6366197723675813;
+    // k = nearest integer of x/(pi/2)
+    const kf = x * two_over_pi;
+    const half: f32 = 0.5;
+    const bias: f32 = if (kf >= 0.0) half else -half;
+    const ki: i32 = @intFromFloat(kf + bias);
+    const r = x - @as(f32, @floatFromInt(ki)) * pio2; // |r| <= pi/4
+
+    const r2 = r * r;
+    const S1: f32 = -1.6666654611e-1;
+    const S2: f32 = 8.3321608736e-3;
+    const S3: f32 = -1.9515295891e-4;
+    const C1: f32 = 4.166664568298827e-2;
+    const C2: f32 = -1.388731625493765e-3;
+    const C3: f32 = 2.443315711809948e-5;
+
+    const sin_r = r + r * r2 * (S1 + r2 * (S2 + r2 * S3));
+    const cos_r = 1.0 - 0.5 * r2 + r2 * r2 * (C1 + r2 * (C2 + r2 * C3));
+
+    return switch (ki & 3) {
+        0 => .{ .s = sin_r, .c = cos_r },
+        1 => .{ .s = cos_r, .c = -sin_r },
+        2 => .{ .s = -sin_r, .c = -cos_r },
+        else => .{ .s = -cos_r, .c = sin_r },
+    };
+}
+
+pub inline fn fastSin(x: f32) f32 {
+    return sinCos(x).s;
+}
+
+pub inline fn fastCos(x: f32) f32 {
+    return sinCos(x).c;
+}
+
+// ---------------------------------------------------------------------------
+// Coordinate transformations (amplitude invariant Clarke, standard Park).
+// ---------------------------------------------------------------------------
+
+/// ABC -> ab. C is not needed (ia + ib + ic = 0).
+pub fn clarkeAB(ab_in: vec2) vec2 {
+    const a, const b = ab_in;
+    return .{ a, (a + 2.0 * b) / @sqrt(3.0) };
+}
+
+/// ab -> ABC.
+pub fn inv_clarke(ab: vec2) vec3 {
+    const a, const b = ab;
+    const B = -0.5 * a + (@sqrt(3.0) / 2.0) * b;
+    const C = -0.5 * a - (@sqrt(3.0) / 2.0) * b;
+    return .{ a, B, C };
+}
+
+/// ab -> dq.
+pub fn park(ab: vec2, theta: f32) vec2 {
+    const st, const ct = .{ @sin(theta), @cos(theta) };
+    return parkST(ab, st, ct);
+}
+
+/// dq -> ab.
+pub fn inv_park(dq: vec2, theta: f32) vec2 {
+    const st, const ct = .{ @sin(theta), @cos(theta) };
+    return invParkST(dq, st, ct);
+}
+
+inline fn parkST(ab: vec2, st: f32, ct: f32) vec2 {
+    const a, const b = ab;
+    return .{ a * ct + b * st, b * ct - a * st };
+}
+
+inline fn invParkST(dq: vec2, st: f32, ct: f32) vec2 {
+    const d, const q = dq;
+    return .{ d * ct - q * st, d * st + q * ct };
+}
+
+/// Phase voltages (volts, star point) -> PWM duties in [0, 1] (min/max
+/// injection, the same modulation the rest of the firmware uses).
+pub fn svpwm(abc: vec3, vdc: f32) vec3 {
+    const common = -0.5 * (@reduce(.Max, abc) + @reduce(.Min, abc));
+    return std.math.clamp(
+        @mulAdd(vec3, abc + @as(vec3, @splat(common)), @splat(1.0 / vdc), @splat(0.5)),
+        @as(vec3, @splat(0.0)),
+        @as(vec3, @splat(1.0)),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Filters
+// ---------------------------------------------------------------------------
+
+/// Two cascaded one pole low pass filters. Two poles are used because the
+/// demodulator output still contains a large component at 2*inject_hz which
+/// a single pole would only attenuate by ~20 dB.
+pub const Lpf2 = struct {
+    y1: f32 = 0.0,
+    y2: f32 = 0.0,
+    a: f32 = 0.0,
+
+    pub fn init(cutoff_hz: f32, sample_hz: f32) Lpf2 {
+        return .{ .a = 1.0 - @exp(-tau * cutoff_hz / sample_hz) };
+    }
+
+    pub fn update(self: *Lpf2, x: f32) f32 {
+        self.y1 += self.a * (x - self.y1);
+        self.y2 += self.a * (self.y1 - self.y2);
+        return self.y2;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Observer
+// ---------------------------------------------------------------------------
+
+pub const Config = struct {
+    /// Rate at which `step()` is called, i.e. the PWM (= current sampling)
+    /// frequency. With TIM1 centre aligned, ARR = 2099 and a 168 MHz timer
+    /// clock this is 40 kHz.
+    sample_hz: f32 = 40_000.0,
+
+    /// Injection frequency: a few hundred Hz up to ~1.5 kHz. Must stay well
+    /// below `sample_hz` and well above the electrical frequency of the
+    /// motor.
+    inject_hz: f32 = 1_000.0,
+
+    /// Injected voltage amplitude in volts (peak value along the estimated
+    /// d-axis). The resulting high frequency current is roughly
+    /// I_h ~ inject_volts / (2*pi*inject_hz*L), e.g. 0.5 V at 1 kHz with
+    /// L = 120 uH gives ~0.7 A. Keep I_h at ~10-30% of the rated current, it
+    /// is audible and it does produce a small torque ripple.
+    inject_volts: f32 = 0.5,
+
+    /// Cut-off of the demodulation low pass filters. Rule of thumb:
+    /// inject_hz/10 .. inject_hz/5, and at least ~3x the PLL bandwidth.
+    /// Lower = cleaner (less current sensor offset leakage), slower loop.
+    demod_lpf_hz: f32 = 100.0,
+
+    /// Tracking PLL gains. The error is err ~ g*dTh with g = 2*D/S (the
+    /// saliency ratio, ~0.3 for a typical small BLDC, ~0.7 for an IPM), so
+    /// the closed loop is s^2 + g*pll_kp*s + g*pll_ki:
+    ///     natural frequency w_n = sqrt(g*pll_ki)   [rad/s]
+    ///     damping           zeta = g*pll_kp / (2*w_n)
+    /// Defaults give w_n ~ 60 rad/s, zeta ~ 0.8 for g = 0.3.
+    /// Tuning at the bench: raise both until the estimate starts to ring,
+    /// then halve them. A near non-salient motor (g ~ 0.1) needs ~3x more.
+    pll_kp: f32 = 250.0,
+    pll_ki: f32 = 12_000.0,
+
+    /// Clamp of the estimated electrical speed [rad/s].
+    max_omega: f32 = tau * 500.0,
+
+    /// +1 when Ld < Lq (normal for IPM/SPM with saliency), -1 when Ld > Lq.
+    /// Symptom of the wrong sign: the estimate runs away and saturates at
+    /// +/-max_omega.
+    saliency_sign: f32 = 1.0,
+
+    /// Calibration offset added to the reported angle [rad]. Use it to trim
+    /// the systematic error caused by the current sampling delay/filters.
+    angle_trim: f32 = 0.0,
+};
+
+pub const Observer = struct {
+    cfg: Config,
+
+    /// Estimated electrical angle [rad], wrapped into [0, tau).
+    theta: f32 = 0.0,
+    /// Estimated electrical speed [rad/s].
+    omega: f32 = 0.0,
+    /// Integrator state of the type-2 tracking loop [rad/s].
+    integral: f32 = 0.0,
+    /// Injection phase w_h*t [rad], wrapped into [0, tau).
+    inj_phase: f32 = 0.0,
+
+    /// Demodulated (low passed) components: demod_d = C*(S + D*cos2dTh),
+    /// demod_q = C*D*sin2dTh. `demod_d` is proportional to the amplitude of
+    /// the injected high frequency current [A].
+    demod_d: f32 = 0.0,
+    demod_q: f32 = 0.0,
+    /// |demod_d| - HF current amplitude, tells whether the injection is
+    /// strong enough to be measured at all.
+    mag: f32 = 0.0,
+    /// Normalised error fed to the PLL, ~ (2*D/S)*dTh around lock, clamped to
+    /// [-1, 1].
+    err: f32 = 0.0,
+
+    lpf_d: Lpf2,
+    lpf_q: Lpf2,
+
+    pub fn init(cfg: Config) Observer {
+        return .{
+            .cfg = cfg,
+            .lpf_d = Lpf2.init(cfg.demod_lpf_hz, cfg.sample_hz),
+            .lpf_q = Lpf2.init(cfg.demod_lpf_hz, cfg.sample_hz),
+        };
+    }
+
+    /// Reported (calibrated) electrical angle in [0, tau).
+    pub fn angle(self: *const Observer) f32 {
+        return wrapTau(self.theta + self.cfg.angle_trim);
+    }
+
+    pub fn angleDeg(self: *const Observer) f32 {
+        return self.angle() * 180.0 / std.math.pi;
+    }
+
+    /// Run one control step: feed the two measured phase currents [A] and get
+    /// the three phase voltages [V] that should be applied for this PWM
+    /// period.
+    pub fn step(self: *Observer, ia: f32, ib: f32) vec3 {
+        const cfg = self.cfg;
+        const dt = 1.0 / cfg.sample_hz;
+
+        // 1) advance the injection phase
+        self.inj_phase = wrapTau(self.inj_phase + tau * cfg.inject_hz * dt);
+        const inj = sinCos(self.inj_phase);
+        const s_h = inj.s;
+        const c_h = inj.c;
+
+        // 2) measured currents in the estimated frame
+        const th = sinCos(self.theta);
+        const st = th.s;
+        const ct = th.c;
+        const i_dq = parkST(clarkeAB(.{ ia, ib }), st, ct);
+
+        // 3) synchronous demodulation: the inductive response is in
+        //    quadrature with the injected cos(), hence the sin() reference
+        self.demod_d = self.lpf_d.update(i_dq[0] * s_h);
+        self.demod_q = self.lpf_q.update(i_dq[1] * s_h);
+
+        // 4) normalised angle error. demod_d is the (rotor independent)
+        //    carrier amplitude and it scales both channels, so using it as
+        //    the normaliser removes the injection amplitude/frequency and the
+        //    current sensor gain from the loop gain.
+        self.mag = @abs(self.demod_d);
+        self.err = if (self.mag > 1e-6)
+            std.math.clamp(cfg.saliency_sign * self.demod_q / self.demod_d, -1.0, 1.0)
+        else
+            0.0;
+
+        // 5) tracking PLL (type 2): err -> speed -> angle
+        self.integral = std.math.clamp(
+            self.integral + cfg.pll_ki * self.err * dt,
+            -cfg.max_omega,
+            cfg.max_omega,
+        );
+        self.omega = std.math.clamp(
+            cfg.pll_kp * self.err + self.integral,
+            -cfg.max_omega,
+            cfg.max_omega,
+        );
+        self.theta = wrapTau(self.theta + self.omega * dt);
+
+        // 6) inject along the estimated d-axis
+        return inv_clarke(invParkST(.{ cfg.inject_volts * c_h, 0.0 }, st, ct));
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Tests: run the observer against a simulated salient PMSM.
+// ---------------------------------------------------------------------------
+
+/// Very simple salient PMSM / RL model, just enough to exercise the observer:
+///   v_d = R*i_d + Ld*di_d/dt - w*Lq*i_q
+///   v_q = R*i_q + Lq*di_q/dt + w*Ld*i_d + w*flux
+const Motor = struct {
+    ld: f32 = 120e-6,
+    lq: f32 = 200e-6,
+    rs: f32 = 0.15,
+    flux: f32 = 0.0,
+    theta: f32 = 0.0,
+    omega: f32 = 0.0,
+    i_d: f32 = 0.0,
+    i_q: f32 = 0.0,
+    /// Current sensor offset errors.
+    offset_a: f32 = 0.0,
+    offset_b: f32 = 0.0,
+
+    fn step(self: *Motor, v_abc: vec3, dt: f32) void {
+        const v_dq = park(clarkeAB(.{ v_abc[0], v_abc[1] }), self.theta);
+        const di_d = (v_dq[0] - self.rs * self.i_d + self.omega * self.lq * self.i_q) / self.ld;
+        const di_q = (v_dq[1] - self.rs * self.i_q - self.omega * self.ld * self.i_d - self.omega * self.flux) / self.lq;
+        self.i_d += di_d * dt;
+        self.i_q += di_q * dt;
+        self.theta = wrapTau(self.theta + self.omega * dt);
+    }
+
+    fn currents(self: *const Motor) vec2 {
+        const ab = inv_park(.{ self.i_d, self.i_q }, self.theta);
+        // ia = i_alpha, ib = (sqrt(3)*i_beta - i_alpha)/2
+        return .{ ab[0] + self.offset_a, (@sqrt(3.0) * ab[1] - ab[0]) / 2.0 + self.offset_b };
+    }
+};
+
+/// Angle error of the observer folded into [-pi/2, pi/2), because the HFI
+/// observer is known up to theta -> theta + pi.
+fn foldedError(est: f32, truth: f32) f32 {
+    return 0.5 * wrapPi(2.0 * (est - truth));
+}
+
+const Stats = struct {
+    /// Worst and RMS folding angle error over the measurement window.
+    max_err: f32,
+    rms_err: f32,
+    /// Mean estimated speed over the measurement window.
+    mean_omega: f32,
+};
+
+/// Run `settle` steps, then measure for `measure` steps.
+fn run(obs: *Observer, motor: *Motor, settle: usize, measure: usize) Stats {
+    const dt = 1.0 / obs.cfg.sample_hz;
+    var max_err: f32 = 0.0;
+    var sum_sq: f32 = 0.0;
+    var sum_w: f32 = 0.0;
+
+    for (0..settle + measure) |n| {
+        const i = motor.currents();
+        const v_abc = obs.step(i[0], i[1]);
+        motor.step(v_abc, dt);
+        if (n >= settle) {
+            const e = foldedError(obs.theta, motor.theta);
+            max_err = @max(max_err, @abs(e));
+            sum_sq += e * e;
+            sum_w += obs.omega;
+        }
+    }
+    const n: f32 = @floatFromInt(measure);
+    return .{ .max_err = max_err, .rms_err = @sqrt(sum_sq / n), .mean_omega = sum_w / n };
+}
+
+test "observer locks onto a stationary rotor from any start angle" {
+    for ([_]f32{ 0.0, 0.6, 1.4, 2.9, -2.6 }) |true_angle| {
+        var motor = Motor{ .theta = wrapTau(true_angle), .offset_a = 0.1, .offset_b = -0.08 };
+        var obs = Observer.init(.{});
+        const s = run(&obs, &motor, 12_000, 4_000); // 300 ms + 100 ms measured
+        try std.testing.expect(s.max_err < 0.02); // ~1 deg
+        try std.testing.expect(@abs(s.mean_omega) < 1.0);
+        try std.testing.expect(obs.mag > 1e-4); // the injection is measurable
+    }
+}
+
+test "observer ignores large current sensor offsets" {
+    for ([_]f32{ 0.2, 1.0, 3.0 }) |off| {
+        var motor = Motor{ .theta = 1.0, .offset_a = off, .offset_b = -0.7 * off };
+        var obs = Observer.init(.{});
+        const s = run(&obs, &motor, 12_000, 4_000);
+        try std.testing.expect(s.max_err < 0.05);
+    }
+}
+
+test "observer tracks a rotating rotor" {
+    for ([_]f32{ 5.0, 20.0, 60.0 }) |omega| {
+        var motor = Motor{ .theta = 0.3, .omega = omega, .flux = 0.004 };
+        var obs = Observer.init(.{});
+        const s = run(&obs, &motor, 8_000, 8_000);
+        try std.testing.expect(s.max_err < 0.05);
+        try std.testing.expect(@abs(s.mean_omega - omega) < 1.0);
+    }
+}
+
+test "saliency_sign fixes a motor with Ld > Lq" {
+    // with the default (+1) the estimate runs away and saturates
+    {
+        var motor = Motor{ .ld = 200e-6, .lq = 90e-6, .theta = 0.6 };
+        var obs = Observer.init(.{});
+        const s = run(&obs, &motor, 8_000, 2_000);
+        try std.testing.expect(s.rms_err > 0.3);
+    }
+    // with -1 it locks like every other motor
+    {
+        var motor = Motor{ .ld = 200e-6, .lq = 90e-6, .theta = 0.6 };
+        var obs = Observer.init(.{ .saliency_sign = -1.0 });
+        const s = run(&obs, &motor, 12_000, 4_000);
+        try std.testing.expect(s.max_err < 0.02);
+    }
+}
+
+test "injection frequency and amplitude do not change the loop gain" {
+    // the normalised error makes the observer insensitive to V_h and w_h
+    var motor = Motor{ .theta = 2.2 };
+    var obs = Observer.init(.{ .inject_hz = 500.0, .inject_volts = 1.5 });
+    const s = run(&obs, &motor, 12_000, 4_000);
+    try std.testing.expect(s.max_err < 0.02);
+}
+
+test "fastSin/fastCos match the builtins" {
+    // whole range the observer uses (angles are wrapped into [0, tau)) plus
+    // some slack on both sides
+    var i: i32 = -800;
+    while (i <= 800) : (i += 1) {
+        const x = @as(f32, @floatFromInt(i)) * 0.01; // -8 .. 8 rad
+        const sc = sinCos(x);
+        try std.testing.expect(@abs(sc.s - @sin(x)) < 1e-6);
+        try std.testing.expect(@abs(sc.c - @cos(x)) < 1e-6);
+    }
+}
+
+test "transformations are consistent" {
+    const theta = 0.9;
+    const dq = vec2{ 1.5, -0.7 };
+    const ab = inv_park(dq, theta);
+    try std.testing.expectApproxEqAbs(dq[0], park(ab, theta)[0], 1e-6);
+    try std.testing.expectApproxEqAbs(dq[1], park(ab, theta)[1], 1e-6);
+
+    const abc = inv_clarke(ab);
+    try std.testing.expectApproxEqAbs(0.0, @reduce(.Add, abc), 1e-6);
+    try std.testing.expectApproxEqAbs(ab[0], clarkeAB(.{ abc[0], abc[1] })[0], 1e-6);
+    try std.testing.expectApproxEqAbs(ab[1], clarkeAB(.{ abc[0], abc[1] })[1], 1e-6);
+}
+
+test "svpwm stays in the linear range and is centred" {
+    const d = svpwm(.{ 1.0, -0.5, -0.5 }, 20.0);
+    try std.testing.expectApproxEqAbs(0.5375, d[0], 1e-5);
+    try std.testing.expectApproxEqAbs(0.4625, d[1], 1e-5);
+    try std.testing.expectApproxEqAbs(1.0, d[0] + @min(d[1], d[2]), 1e-5);
+    // clipping
+    const sat = svpwm(.{ 100.0, -100.0, 0.0 }, 20.0);
+    try std.testing.expectApproxEqAbs(1.0, sat[0], 1e-5);
+    try std.testing.expectApproxEqAbs(0.0, @min(sat[1], sat[2]), 1e-5);
+}
