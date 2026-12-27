@@ -229,11 +229,17 @@ pub const Config = struct {
     pll_ki: f32 = 12_000.0,
 
     /// Demodulated carrier amplitude below which the position is considered
-    /// unknown (typically 100x less than a healthy ripple). Without this a
-    /// pure integrator never forgets: one burst of noise - a supply restart,
-    /// a shorted phase, the driver waking up - winds it up and `theta` then
-    /// creeps along forever with err = 0 and no carrier at all.
-    min_mag: f32 = 5e-3,
+    /// unknown. Without this a pure integrator never forgets: one burst of
+    /// noise - a supply restart, a shorted phase, the driver waking up - winds
+    /// it up and `theta` then creeps along forever with err = 0 and no carrier
+    /// at all.
+    ///
+    /// The value is set from the two sides that matter: a usable HFI signal
+    /// (2 ADC counts of ripple in the sweep) demodulates to ~80 mA, and the
+    /// glitches seen on real hardware read up to ~12 mA, so 20 mA sits between
+    /// them. The sweep in main.zig picks the injection, so anything it accepts
+    /// is above this.
+    min_mag: f32 = 2e-2,
 
     /// Clamp of the estimated electrical speed [rad/s].
     max_omega: f32 = tau * 500.0,
