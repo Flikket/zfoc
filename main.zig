@@ -93,6 +93,9 @@ const banner_period: u32 = 600;
 
 var observer: hfi.Observer = undefined; // initialised in main() by setup_timing()
 var current_offset_v: [2]f32 = .{ 0.85, 0.85 };
+/// The same offsets in ADC counts: the raw-count demodulator in the interrupt
+/// works on counts, so it needs the centre as a count, not as a voltage.
+var current_offset_counts: [2]f32 = .{ 2048.0, 2048.0 };
 var isr_ticks: u32 = 0;
 
 const telemetry = struct {
@@ -122,6 +125,17 @@ const telemetry = struct {
     var ccr_pp: u32 = 0;
     /// DRV8301 nFAULT pin (PD2): 1 = high = no fault, 0 = asserted.
     var nfault: u32 = 0;
+    /// Raw peak to peak of channel A in ADC counts (iapp in mA divides this by
+    /// the current scale, so a big pp with a tiny dm means the counts jump
+    /// without following the injection).
+    var raw_pp: u32 = 0;
+    /// The injected carrier in channel A, demodulated from the raw counts
+    /// exactly like the boot sweep does, split into its two projections (mA).
+    /// If these are large while hf (the observer's own demodulator) is small,
+    /// the measured current is fine and the fault is in the observer chain,
+    /// not in the ADC.
+    var demod_c: i32 = 0;
+    var demod_s: i32 = 0;
     /// ADC conversions that timed out since reset.
     var adc_misses: u32 = 0;
 };
@@ -137,6 +151,12 @@ const isr_diag = struct {
     var ccr_max: u16 = 0;
     var nfault: u32 = 1;
     var adc_misses: u32 = 0;
+    // synchronous demodulator on the raw counts
+    var acc_c: f32 = 0.0;
+    var acc_s: f32 = 0.0;
+    var acc_n: u32 = 0;
+    var raw_min: u16 = 0xFFFF;
+    var raw_max: u16 = 0;
 };
 
 /// min/max of the measured currents since the last telemetry frame.
@@ -377,8 +397,12 @@ pub fn main() !void {
         const nfault = @atomicLoad(u32, &telemetry.nfault, .monotonic);
         const misses = @atomicLoad(u32, &telemetry.adc_misses, .monotonic);
 
-        log_line("pos: {d}.{d} err: {d} hf: {d} ia: {d} iapp: {d} ib: {d} ibpp: {d} ra: {d} rb: {d} ccr: {d} cpp: {d} nf: {d} miss: {d}\r\n", .{
-            deg10 / 10, deg10 % 10, err, hf_ma, ia_ma, ia_pp, ib_ma, ib_pp, raw_a, raw_b, ccr, ccr_pp, nfault, misses,
+        const rpp = @atomicLoad(u32, &telemetry.raw_pp, .monotonic);
+        const dmc = @atomicLoad(i32, &telemetry.demod_c, .monotonic);
+        const dms = @atomicLoad(i32, &telemetry.demod_s, .monotonic);
+
+        log_line("pos: {d}.{d} err: {d} hf: {d} dmc: {d} dms: {d} rpp: {d} ia: {d} iapp: {d} ib: {d} ibpp: {d} ra: {d} rb: {d} ccr: {d} cpp: {d} nf: {d} miss: {d}\r\n", .{
+            deg10 / 10, deg10 % 10, err, hf_ma, dmc, dms, rpp, ia_ma, ia_pp, ib_ma, ib_pp, raw_a, raw_b, ccr, ccr_pp, nfault, misses,
         });
     }
 }
@@ -420,6 +444,17 @@ pub fn tim1cc_handler() void {
     const v_abc = observer.step(ia, ib);
     set_duty(hfi.svpwm(v_abc, vdc));
 
+    // Independent check of the same data the observer just used: demodulate the
+    // raw ADC counts against the phase that produced this PWM period. Same
+    // maths as the boot sweep, so the two amplitudes are directly comparable.
+    const sc = hfi.sinCos(observer.inj_phase);
+    const x = @as(f32, @floatFromInt(raw_a)) - current_offset_counts[0];
+    isr_diag.acc_c += x * sc.c;
+    isr_diag.acc_s += x * sc.s;
+    isr_diag.acc_n += 1;
+    isr_diag.raw_min = @min(isr_diag.raw_min, raw_a);
+    isr_diag.raw_max = @max(isr_diag.raw_max, raw_a);
+
     if (isr_ticks % telemetry_div == 0) publish_telemetry();
 }
 
@@ -443,6 +478,20 @@ fn publish_telemetry() void {
         0;
     @atomicStore(u32, &telemetry.ccr_pp, ccr_pp, .monotonic);
     @atomicStore(u32, &telemetry.nfault, isr_diag.nfault, .monotonic);
+    @atomicStore(u32, &telemetry.raw_pp, isr_diag.raw_max -| isr_diag.raw_min, .monotonic);
+    if (isr_diag.acc_n >= 32) {
+        const k = 2.0 / @as(f32, @floatFromInt(isr_diag.acc_n));
+        @atomicStore(i32, &telemetry.demod_c, milli(count_to_amps(k * isr_diag.acc_c)), .monotonic);
+        @atomicStore(i32, &telemetry.demod_s, milli(count_to_amps(k * isr_diag.acc_s)), .monotonic);
+    } else {
+        @atomicStore(i32, &telemetry.demod_c, 0, .monotonic);
+        @atomicStore(i32, &telemetry.demod_s, 0, .monotonic);
+    }
+    isr_diag.acc_c = 0.0;
+    isr_diag.acc_s = 0.0;
+    isr_diag.acc_n = 0;
+    isr_diag.raw_min = 0xFFFF;
+    isr_diag.raw_max = 0;
     @atomicStore(u32, &telemetry.adc_misses, isr_diag.adc_misses, .monotonic);
     isr_diag.ccr_min = 0xFFFF;
     isr_diag.ccr_max = 0;
@@ -541,6 +590,10 @@ fn calibrate_current_offsets() ?[2]u16 {
     current_offset_v = .{
         adc_vref * @as(f32, @floatFromInt(counts[0])) / adc_full_scale,
         adc_vref * @as(f32, @floatFromInt(counts[1])) / adc_full_scale,
+    };
+    current_offset_counts = .{
+        @floatFromInt(counts[0]),
+        @floatFromInt(counts[1]),
     };
     return counts;
 }
