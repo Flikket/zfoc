@@ -11,10 +11,10 @@ pub export var vec linksection(".isr_vector") = [_]?*const anyopaque{
     &_estack, // _estack
     &reset_handler, // Reset_Handler
     &default_handler, // NMI_Handler
-    &default_handler1, // HardFault_Handler
-    &default_handler, // MemManage_Handler
-    &default_handler, // BusFault_Handler
-    &default_handler, // UsageFault_Handler
+    &root.hard_fault_handler, // HardFault_Handler
+    &root.hard_fault_handler, // MemManage_Handler
+    &root.hard_fault_handler, // BusFault_Handler
+    &root.hard_fault_handler, // UsageFault_Handler
     null, // 0
     null, // 0
     null, // 0
@@ -137,6 +137,17 @@ fn default_handler1() void {
 }
 
 export fn reset_handler() void {
+    // FPU on, absolutely first: CPACR = 0xE000ED88, full access to CP10/CP11.
+    //
+    // This cannot live in main(): a function that touches f32 gets a VFP
+    // prologue (`vpush {d8}`) emitted *before* its first statement, and with
+    // CPACR = 0 (reset value) the very first VFP instruction raises a NOCP
+    // UsageFault, which escalates to HardFault and the board goes silent -
+    // before a single byte reaches the UART. The volatile store plus the
+    // dsb/isb sequence is the documented way to switch the coprocessor on.
+    @as(*volatile u32, @ptrFromInt(0xE000ED88)).* |= 0x00F00000;
+    asm volatile ("dsb 0xF\nisb 0xF" ::: .{ .memory = true });
+
     // Zero .bss and copy .data from flash.
     //
     // Written as explicit volatile byte loops on purpose: the previous
@@ -156,7 +167,10 @@ export fn reset_handler() void {
     i = 0;
     while (i < data_len) : (i += 1) dst[i] = src[i];
 
-    root.main() catch default_handler();
+    // .never_inline on purpose: when main() is inlined here, LLVM puts a VFP
+    // prologue (vpush {d8..d13}) at the top of reset_handler, *above* the
+    // coprocessor enable, and the firmware faults before doing anything.
+    @call(.never_inline, root.main, .{}) catch default_handler();
     while (true) {}
 }
 

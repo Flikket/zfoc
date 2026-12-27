@@ -20,6 +20,11 @@ const std = @import("std");
 const cm = @import("f405_2.zig");
 const clocks = @import("clocks.zig");
 const uart = @import("uart.zig");
+const fault = @import("fault.zig");
+
+/// Every fault that the vector table can route here prints a report on USART2
+/// (see fault.zig) instead of leaving the board silent.
+pub const hard_fault_handler = fault.handler;
 
 comptime {
     _ = cm; // vector table + reset_handler

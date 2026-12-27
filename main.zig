@@ -28,6 +28,11 @@ const cm = @import("f405_2.zig");
 const hfi = @import("hfi.zig");
 const clocks = @import("clocks.zig");
 const uart = @import("uart.zig");
+const fault = @import("fault.zig");
+
+/// Every fault that the vector table can route here prints a report on USART2
+/// (see fault.zig) instead of leaving the board silent.
+pub const hard_fault_handler = fault.handler;
 
 comptime {
     _ = cm; // pulls in the vector table and reset_handler
@@ -143,7 +148,10 @@ const info = struct {
 pub fn main() !void {
     clocks.init(); // bounded: falls back to HSI instead of hanging
 
-    @as(*u32, @ptrFromInt(0xE000ED88)).* |= 0x00F00000; // FPU enable
+    // The FPU is already on (reset_handler does it before any f32 code can
+    // run); keep this as a belt-and-braces repeat for the case the startup
+    // code is ever replaced.
+    @as(*volatile u32, @ptrFromInt(0xE000ED88)).* |= 0x00F00000;
 
     // --- USART first: the very first thing on the wire is a marker, so a
     // silent port means main() never got here at all -----------------------
