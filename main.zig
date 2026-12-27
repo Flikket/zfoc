@@ -1205,6 +1205,72 @@ fn iv_scan() IvFit {
     return if (fa.amps_top >= fb.amps_top) fa else fb;
 }
 
+const Probe = struct {
+    ia: f32 = 0.0,
+    ib: f32 = 0.0,
+};
+
+/// One applied vector, one polarity, against the neutral baseline. Signed, so
+/// the two channels can be combined into a vector current the same way the
+/// sweep does it.
+fn dc_one(volts: f32, axis: hfi.vec2, ticks: u32) Probe {
+    const neutral = hfi.vec3{ 0.5, 0.5, 0.5 };
+    const cur = hfi.inv_clarke(.{ axis[0] * volts, axis[1] * volts });
+    const adj = hfi.vec3{ 0.5 + cur[0] / vdc, 0.5 + cur[1] / vdc, 0.5 + cur[2] / vdc };
+
+    const base_a = dc_mean(neutral, adc1_base, 200);
+    const base_b = dc_mean(neutral, adc2_base, 200);
+    const held_a = dc_mean(adj, adc1_base, ticks);
+    const held_b = dc_mean(adj, adc2_base, ticks);
+    set_duty(neutral);
+    return .{
+        .ia = count_to_amps(held_a - base_a),
+        .ib = count_to_amps(held_b - base_b),
+    };
+}
+
+/// Six directions, one polarity each. A half bridge whose upper device is dead
+/// can still sink through that device's body diode but cannot source, and the
+/// mirror image holds for a dead lower device - so comparing "A sources" with
+/// "A sinks" says which half of the leg is gone, and comparing the three phases
+/// says which leg. This is the difference between a log that says 'not locked'
+/// and a log that says which FET to replace.
+fn phase_scan() void {
+    const degs = [_]f32{ 0, 60, 120, 180, 240, 300 };
+    const names = [_][]const u8{ "A sources", "C sinks", "B sources", "A sinks", "C sources", "B sinks" };
+    const volts: f32 = 2.0;
+    var ma: [6]u32 = undefined;
+
+    log_line("[sweep] which half bridge is not switching: {d} mV into six directions\r\n", .{
+        @as(u32, @intFromFloat(volts * 1000.0 + 0.5)),
+    });
+    for (degs, 0..) |d, k| {
+        const ang = d * std.math.pi / 180.0;
+        const pr = dc_one(volts, .{ @cos(ang), @sin(ang) }, 600);
+        // same inverse Clarke as everywhere else: i_beta from both channels
+        const ibeta = (pr.ia + 2.0 * pr.ib) / @sqrt(3.0);
+        const mag = @sqrt(pr.ia * pr.ia + ibeta * ibeta);
+        ma[k] = @intCast(@max(milli(mag), 0));
+        log_line("[sweep] dir {d:0>3} deg ({s}): {d} mA\r\n", .{ @as(u32, @intFromFloat(d)), names[k], ma[k] });
+    }
+
+    var lo: u32 = 0xFFFF_FFFF;
+    var hi: u32 = 0;
+    var lo_k: usize = 0;
+    for (ma, 0..) |m, k| {
+        if (m < lo) {
+            lo = m;
+            lo_k = k;
+        }
+        hi = @max(hi, m);
+    }
+    if (hi > 0 and @as(u64, lo) * 10 < @as(u64, hi) * 6) {
+        log_line("[sweep] {s} draws {d} mA where {d} mA is normal: that half of the bridge conducts through a body diode only. Check that FET and its gate drive.\r\n", .{ names[lo_k], lo, hi });
+    } else {
+        log_line("[sweep] all six directions are within 40% of each other: both halves of every leg are switching\r\n", .{});
+    }
+}
+
 fn probe_dc_cal_pin(volts: f32) void {
     const gpiopa_odr: usize = 0x40020014;
     const low = dc_axis(volts, .{ 1.0, 0.0 }, adc1_base, 1.0, 800);
@@ -1264,6 +1330,8 @@ fn adc_sweep() void {
         probe_dc_cal_pin(1.0);
         return;
     }
+    phase_scan();
+
     // The sine has to clear the dead zone at its peak. A 1 V sine against a 1.2 V
     // knee conducts for no part of the cycle at all, which is exactly why every
     // frequency used to read zero, and no amount of averaging fixes it.
