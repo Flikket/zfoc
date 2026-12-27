@@ -66,13 +66,29 @@ pub fn write(base: usize, buf: []const u8) void {
     }
 }
 
-/// Push the buffer out without looking at any status flag: write, then wait one
-/// character time (plus margin) before the next byte.
+/// Push the buffer out. Normal path: wait for TXE (bounded). If TXE does not
+/// come, fall back to pacing the bytes with a delay instead of dropping the
+/// rest of the line. The pacing has to be *longer* than one character time at
+/// this baud, otherwise the next byte overwrites the one still in TDR and
+/// characters silently disappear (that is exactly what happened with the first
+/// version of this function: ~2 cycles per delay loop iteration, not 4, so the
+/// pause was half of what it should have been).
 pub fn blast(base: usize, buf: []const u8, baud: u32) void {
-    const us_per_char = 10_000_000 / baud + 30;
+    const us_per_char = (10_000_000 / baud) * 3 / 2 + 60; // 1.5 char times + margin
+    var paced = false;
     for (buf) |ch| {
+        if (!paced) {
+            var t: u32 = 50_000;
+            while (ld(base, SR) & TXE == 0) {
+                t -= 1;
+                if (t == 0) {
+                    paced = true;
+                    break;
+                }
+            }
+        }
         st(base, DR, ch);
-        clocks.delay_us(us_per_char);
+        if (paced) clocks.delay_us(us_per_char);
     }
 }
 

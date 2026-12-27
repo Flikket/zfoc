@@ -107,6 +107,14 @@ const telemetry = struct {
     /// where the injected HF current shows up.
     var ia_pp: u32 = 0;
     var ib_pp: u32 = 0;
+    /// Raw ADC counts of both shunts and the CCR1 value that was applied.
+    /// Together with iapp these separate "the ADC is not converting" from
+    /// "the bridge is not switching": if ccr moves but the raw counts stay put,
+    /// the ADC side is frozen; if ccr itself is constant, the modulation is
+    /// not happening at all.
+    var raw_a: u32 = 0;
+    var raw_b: u32 = 0;
+    var ccr_a: u32 = 0;
     /// ADC conversions that timed out since reset.
     var adc_misses: u32 = 0;
 };
@@ -115,6 +123,9 @@ const telemetry = struct {
 const isr_diag = struct {
     var ia: f32 = 0.0;
     var ib: f32 = 0.0;
+    var raw_a: u16 = 0;
+    var raw_b: u16 = 0;
+    var ccr_a: u16 = 0;
     var adc_misses: u32 = 0;
 };
 
@@ -335,10 +346,13 @@ pub fn main() !void {
         const ib_ma = @atomicLoad(i32, &telemetry.ib_ma, .monotonic);
         const ia_pp = @atomicLoad(u32, &telemetry.ia_pp, .monotonic);
         const ib_pp = @atomicLoad(u32, &telemetry.ib_pp, .monotonic);
+        const raw_a = @atomicLoad(u32, &telemetry.raw_a, .monotonic);
+        const raw_b = @atomicLoad(u32, &telemetry.raw_b, .monotonic);
+        const ccr = @atomicLoad(u32, &telemetry.ccr_a, .monotonic);
         const misses = @atomicLoad(u32, &telemetry.adc_misses, .monotonic);
 
-        log_line("pos: {d}.{d} err: {d} hf: {d} ia: {d} iapp: {d} ib: {d} ibpp: {d} miss: {d}\r\n", .{
-            deg10 / 10, deg10 % 10, err, hf_ma, ia_ma, ia_pp, ib_ma, ib_pp, misses,
+        log_line("pos: {d}.{d} err: {d} hf: {d} ia: {d} iapp: {d} ib: {d} ibpp: {d} ra: {d} rb: {d} ccr: {d} miss: {d}\r\n", .{
+            deg10 / 10, deg10 % 10, err, hf_ma, ia_ma, ia_pp, ib_ma, ib_pp, raw_a, raw_b, ccr, misses,
         });
     }
 }
@@ -367,6 +381,8 @@ pub fn tim1cc_handler() void {
     };
 
     // measured phase currents (ADC1 -> A, ADC2 -> B)
+    isr_diag.raw_a = raw_a;
+    isr_diag.raw_b = raw_b;
     const ia = adc_to_amps(raw_a, current_offset_v[0]);
     const ib = adc_to_amps(raw_b, current_offset_v[1]);
     isr_diag.ia = ia;
@@ -391,6 +407,9 @@ fn publish_telemetry() void {
     @atomicStore(i32, &telemetry.ib_ma, milli(isr_diag.ib), .monotonic);
     @atomicStore(u32, &telemetry.ia_pp, milli_pp(block.ia_min, block.ia_max), .monotonic);
     @atomicStore(u32, &telemetry.ib_pp, milli_pp(block.ib_min, block.ib_max), .monotonic);
+    @atomicStore(u32, &telemetry.raw_a, isr_diag.raw_a, .monotonic);
+    @atomicStore(u32, &telemetry.raw_b, isr_diag.raw_b, .monotonic);
+    @atomicStore(u32, &telemetry.ccr_a, isr_diag.ccr_a, .monotonic);
     @atomicStore(u32, &telemetry.adc_misses, isr_diag.adc_misses, .monotonic);
     block.started = false;
     _ = @atomicRmw(u32, &telemetry.frame, .Add, 1, .release);
@@ -417,8 +436,20 @@ fn adc_to_amps(count: u16, offset_v: f32) f32 {
     return (volts - offset_v) / (current_gain * shunt_ohm);
 }
 
+/// TIM1 compare registers, written through volatile pointers.
+const tim1_base: usize = 0x40010000;
+const tim1_ccr1: usize = 0x34;
+const tim1_ccr2: usize = 0x38;
+const tim1_ccr3: usize = 0x3C;
+
 fn set_duty(duties: hfi.vec3) void {
-    adv_tim_set_duty(cm.TIM1, duty_count(duties[0]), duty_count(duties[1]), duty_count(duties[2]));
+    const a = duty_count(duties[0]);
+    const b = duty_count(duties[1]);
+    const c = duty_count(duties[2]);
+    mem_st(tim1_base + tim1_ccr1, a);
+    mem_st(tim1_base + tim1_ccr2, b);
+    mem_st(tim1_base + tim1_ccr3, c);
+    isr_diag.ccr_a = a;
 }
 
 fn duty_count(duty: f32) u16 {
