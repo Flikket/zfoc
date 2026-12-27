@@ -76,6 +76,8 @@ const observer_cfg = hfi.Config{
     .angle_trim = 0.0,
 };
 
+const uart_baud: u32 = 115200;
+
 /// UART frame rate = isr_hz / telemetry_div (400 -> 50 Hz at 20 kHz).
 const telemetry_div: u32 = 400;
 
@@ -161,7 +163,7 @@ pub fn main() !void {
     cm.GPIOA.MODER.MODER3 = 0b10; // PA3 = RX
     cm.GPIOA.AFRL.AFRL2 = 7;
     cm.GPIOA.AFRL.AFRL3 = 7;
-    uart.init(cm.USART2, clocks.apb1_hz(), 115200);
+    uart.init(uart.USART2, clocks.apb1_hz(), 115200);
     log_line("\r\n[boot] alive: sysclk {d} MHz ({s}), apb1 {d} MHz, tim1 {d} Hz\r\n", .{
         @as(u32, @intFromFloat(clocks.sysclk_hz / 1e6)),
         clocks.name(),
@@ -451,14 +453,22 @@ fn adc_read_timeout(adc: type, iterations: u32) ?u16 {
 // UART helpers
 // ---------------------------------------------------------------------------
 
+/// Boot/diagnostic output. Deliberately flag-free (paced blast, see uart.zig):
+/// during bring-up the text has to appear even if the USART status flags are
+/// unusable. ~117 us per character at 115200.
 fn log_line(comptime fmt: []const u8, args: anytype) void {
-    uart.print(cm.USART2, fmt, args);
+    var buf: [220]u8 = undefined;
+    if (std.fmt.bufPrint(&buf, fmt, args)) |text| {
+        uart.blast(uart.USART2, text, uart_baud);
+    } else |_| {
+        uart.blast(uart.USART2, "[line too long]\r\n", uart_baud);
+    }
 }
 
 fn send_banner() void {
     var buf: [256]u8 = undefined;
     const pre = info.calib_pre orelse .{ 0, 0 };
-    uart.write(cm.USART2, std.fmt.bufPrint(&buf,
+    uart.blast(uart.USART2, std.fmt.bufPrint(&buf,
         \\=== zfoc HFI bring-up ===
         \\pwm arr {d} @ {d} Hz, vdc {d} V, current {d} x {d} uOhm = {d} mA/count
         \\inject {d} mV @ {d} Hz, demod lpf {d} Hz, pll {d}/{d}
@@ -483,7 +493,7 @@ fn send_banner() void {
         info.calib_post[1],
         info.drv_sr1,
         info.drv_sr2,
-    }) catch "");
+    }) catch "", uart_baud);
 }
 
 // ---------------------------------------------------------------------------

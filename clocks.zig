@@ -120,3 +120,8 @@ pub fn delay_ms(ms: u32) void {
     const loops_per_ms: u32 = @intFromFloat(sysclk_hz / 4000.0);
     delay_loops(ms *% loops_per_ms);
 }
+
+pub fn delay_us(us: u32) void {
+    const loops_per_us: u32 = @intFromFloat(sysclk_hz / 4e6);
+    delay_loops(us *% loops_per_us);
+}

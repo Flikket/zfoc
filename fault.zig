@@ -43,13 +43,23 @@ fn st(addr: usize, value: u32) void {
     @as(*volatile u32, @ptrFromInt(addr)).* = value;
 }
 
-fn putc(ch: u8) void {
-    var t: u32 = 2_000_000;
-    while (ld(usart_sr) & (1 << 7) == 0) { // TXE
-        t -= 1;
-        if (t == 0) return;
+/// Estimated system clock, used only to pace the output.
+var sysclk_est: u32 = 16_000_000;
+
+fn delay_char() void {
+    // one character time at 115200 baud is ~87 us, use ~120 us; the loop below
+    // runs about 4 cycles per iteration
+    var n: u32 = (sysclk_est / 4_000_000) * 120;
+    while (n > 0) : (n -= 1) {
+        @as(*volatile u32, @ptrFromInt(0x2001FFFC)).* = n; // scrub RAM, cannot be optimised away
     }
+}
+
+/// No status-flag polling: a fault report has to appear even if the USART is in
+/// a state where TXE never sets.
+fn putc(ch: u8) void {
     st(usart_dr, ch);
+    delay_char();
 }
 
 fn puts(s: []const u8) void {
@@ -72,8 +82,8 @@ fn put_hex(label: []const u8, value: u32) void {
     puts("\r\n");
 }
 
-/// APB1 clock as configured right now (USART2 baud base).
-fn apb1_hz() u32 {
+/// System clock as configured right now (USART2 baud base is derived from it).
+fn sysclk_hz() u32 {
     const cfgr = ld(rcc_cfgr);
     const sws = (cfgr >> 2) & 0b11;
     var sysclk: u32 = 16_000_000;
@@ -90,13 +100,20 @@ fn apb1_hz() u32 {
         },
         else => sysclk = 16_000_000,
     }
+    return sysclk;
+}
+
+fn apb1_hz() u32 {
+    const cfgr = ld(rcc_cfgr);
     const hpre_div = [16]u32{ 1, 1, 1, 1, 1, 1, 1, 1, 2, 4, 8, 16, 64, 128, 256, 512 };
     const ppre_div = [8]u32{ 1, 1, 1, 1, 2, 4, 8, 16 };
-    const hclk = sysclk / hpre_div[@intCast((cfgr >> 4) & 0xF)];
+    const hclk = sysclk_hz() / hpre_div[@intCast((cfgr >> 4) & 0xF)];
     return hclk / ppre_div[@intCast((cfgr >> 10) & 0x7)];
 }
 
 pub fn handler() void {
+    sysclk_est = sysclk_hz();
+
     // Bring USART2 up regardless of what state the firmware was in.
     st(rcc_ahb1enr, ld(rcc_ahb1enr) | (1 << 0)); // GPIOA
     st(rcc_apb1enr, ld(rcc_apb1enr) | (1 << 17)); // USART2
@@ -127,11 +144,5 @@ pub fn handler() void {
     if (cfsr & (1 << 9) != 0) puts("cause: PRECISERR (see bfar)\r\n");
     if (hfsr & (1 << 1) != 0) puts("cause: VECTTBL - bad vector table entry\r\n");
     puts("*** halted, reset the board ***\r\n");
-    // let the last byte leave the shift register
-    var t: u32 = 2_000_000;
-    while (ld(usart_sr) & (1 << 6) == 0) {
-        t -= 1;
-        if (t == 0) break;
-    }
     while (true) {}
 }
