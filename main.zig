@@ -658,7 +658,11 @@ fn adc_read_vrefint() ?u16 {
     // it needs microseconds, so ask for the longest one.
     mem_st(adc_ccr, mem_ld(adc_ccr) | adc_ccr_tsvrefe);
     mem_st(adc1_base + adc_smpr1, (smpr1 & ~(@as(u32, 0b111) << 21)) | (@as(u32, 0b111) << 21));
-    mem_st(adc1_base + adc_jsqr, (jsqr & ~@as(u32, 0x1F)) | 17);
+    // The firmware puts its single converted channel in JSQ1 (bits 19:15) with
+    // JL = 0, so writing JSQ4 does nothing at all - that is how the first
+    // attempt came back with the shunt channel's value. Write both fields.
+    const chan: u32 = (17 << 15) | 17;
+    mem_st(adc1_base + adc_jsqr, (jsqr & ~((@as(u32, 0x1F) << 15) | 0x1F)) | chan);
     _ = adc_read_timeout(adc1_base, 400_000); // first one can still be the old channel
     const v = adc_read_timeout(adc1_base, 400_000);
     mem_st(adc1_base + adc_jsqr, jsqr);
@@ -912,16 +916,56 @@ fn sweep_log(p: SweepPoint) void {
 
 /// Hold a constant vector and average the raw counts of one ADC channel. The
 /// first half of the window is thrown away so the current can settle.
+const dc_bins: usize = 160;
+const dc_bin_ticks: u32 = 5;
+var dc_bin_sum = [_]f32{0} ** dc_bins;
+var dc_bin_n = [_]u32{0} ** dc_bins;
+
+/// Applied as an exponential rise, a motor winding shows its time constant
+/// directly: t until the current reaches 63% of its final value, and L = t * R.
+fn dc_tau_us() u32 {
+    var last: f32 = 0;
+    var nlast: u32 = 0;
+    for (dc_bins - 20..dc_bins) |k| {
+        if (dc_bin_n[k] == 0) continue;
+        last += dc_bin_sum[k] / @as(f32, @floatFromInt(dc_bin_n[k]));
+        nlast += 1;
+    }
+    if (nlast == 0) return 0;
+    const i_inf = last / @as(f32, @floatFromInt(nlast));
+    const first = if (dc_bin_n[0] != 0) dc_bin_sum[0] / @as(f32, @floatFromInt(dc_bin_n[0])) else i_inf;
+    const target = first + (i_inf - first) * 0.632;
+    const rising = i_inf >= first;
+    for (0..dc_bins) |k| {
+        if (dc_bin_n[k] == 0) continue;
+        const v = dc_bin_sum[k] / @as(f32, @floatFromInt(dc_bin_n[k]));
+        if (if (rising) v >= target else v <= target) {
+            const t = (@as(u32, @intCast(k)) * dc_bin_ticks) * 1_000_000 / @as(u32, @intFromFloat(isr_hz));
+            return t;
+        }
+    }
+    return 0;
+}
+
 fn dc_mean(duties: hfi.vec3, adc_base: usize, ticks: u32) f32 {
     set_duty(duties);
+    for (0..dc_bins) |k| {
+        dc_bin_sum[k] = 0;
+        dc_bin_n[k] = 0;
+    }
     var sum: f32 = 0.0;
     var n: u32 = 0;
     var i: u32 = 0;
     while (i < ticks) : (i += 1) {
         if (!tim1_take_cc4()) continue;
         const raw = adc_read_fast(adc_base) orelse continue;
+        const b: usize = @intCast(i / dc_bin_ticks);
+        if (b < dc_bins) {
+            dc_bin_sum[b] += @floatFromInt(raw);
+            dc_bin_n[b] += 1;
+        }
         if (i < ticks / 2) continue;
-        sum += @as(f32, @floatFromInt(raw));
+        sum += @floatFromInt(raw);
         n += 1;
     }
     return if (n == 0) 0.0 else sum / @as(f32, @floatFromInt(n));
@@ -936,6 +980,8 @@ const DcAxis = struct {
     /// shunt amplifier sits, which is how an unpowered amplifier looks.
     plus: f32 = 0.0,
     minus: f32 = 0.0,
+    /// Time constant of the current rise, microseconds, and L = tau * R.
+    tau_us: u32 = 0,
 };
 
 /// One direction, first +then- the voltage, and the mean of the raw counts for
@@ -952,6 +998,7 @@ fn dc_axis(volts: f32, axis: hfi.vec2, adc_base: usize, gain: f32) DcAxis {
     const up = hfi.inv_clarke(.{ axis[0] * volts, axis[1] * volts });
     const dn = hfi.inv_clarke(.{ -axis[0] * volts, -axis[1] * volts });
     const p = dc_mean(.{ 0.5 + up[0] / vdc, 0.5 + up[1] / vdc, 0.5 + up[2] / vdc }, adc_base, ticks);
+    const tau = dc_tau_us();
     const m = dc_mean(.{ 0.5 + dn[0] / vdc, 0.5 + dn[1] / vdc, 0.5 + dn[2] / vdc }, adc_base, ticks);
     set_duty(.{ 0.5, 0.5, 0.5 });
 
@@ -963,10 +1010,18 @@ fn dc_axis(volts: f32, axis: hfi.vec2, adc_base: usize, gain: f32) DcAxis {
         .amps = amps,
         .plus = p,
         .minus = m,
+        .tau_us = tau,
     };
 }
 
-fn dc_test(volts: f32) void {
+const DcTest = struct {
+    /// Largest current either axis drew, milliamps.
+    ma: u32 = 0,
+    /// Winding resistance from the axis that drew it, ohms.
+    r: f32 = 0.0,
+};
+
+fn dc_test(volts: f32) DcTest {
     const mv: u32 = @intFromFloat(volts * 1000.0 + 0.5);
     const a = dc_axis(volts, .{ 1.0, 0.0 }, adc1_base, 1.0);
     const b = dc_axis(volts, .{ 0.0, 1.0 }, adc2_base, @sqrt(3.0) / 2.0);
@@ -979,17 +1034,39 @@ fn dc_test(volts: f32) void {
     const bm10: u32 = @intFromFloat(@max(b.minus, 0.0) * 10.0 + 0.5);
 
     if (a_ma < 20) {
-        log_line("[sweep] dc alpha {d} mV: ra {d}.{d} / {d}.{d} = {d} mA - OPEN, A against B and C carries no current\r\n", .{ mv, ap10 / 10, ap10 % 10, am10 / 10, am10 % 10, a_ma });
+        log_line("[sweep] dc alpha {d} mV: ra {d}.{d} / {d}.{d} = {d} mA - under the measurement floor, A against B and C\r\n", .{ mv, ap10 / 10, ap10 % 10, am10 / 10, am10 % 10, a_ma });
     } else {
         const z10: u32 = @intFromFloat(a.z * 10.0 + 0.5);
-        log_line("[sweep] dc alpha {d} mV: ra {d}.{d} / {d}.{d} = {d} mA => R ~ {d}.{d} Ohm, A<->(B,C) is closed\r\n", .{ mv, ap10 / 10, ap10 % 10, am10 / 10, am10 % 10, a_ma, z10 / 10, z10 % 10 });
+        // L = tau * R, in mH: tau is microseconds and R is ohms.
+        const l_mh: u32 = @intFromFloat(@as(f32, @floatFromInt(a.tau_us)) * a.z / 1000.0 + 0.5);
+        log_line("[sweep] dc alpha {d} mV: ra {d}.{d} / {d}.{d} = {d} mA => R {d}.{d} Ohm, tau {d} us, L {d} mH\r\n", .{ mv, ap10 / 10, ap10 % 10, am10 / 10, am10 % 10, a_ma, z10 / 10, z10 % 10, a.tau_us, l_mh });
     }
     if (b_ma < 20) {
-        log_line("[sweep] dc beta {d} mV: rb {d}.{d} / {d}.{d} = {d} mA - OPEN, B against C carries no current\r\n", .{ mv, bp10 / 10, bp10 % 10, bm10 / 10, bm10 % 10, b_ma });
+        log_line("[sweep] dc beta {d} mV: rb {d}.{d} / {d}.{d} = {d} mA - under the measurement floor, B against C\r\n", .{ mv, bp10 / 10, bp10 % 10, bm10 / 10, bm10 % 10, b_ma });
     } else {
         const z10: u32 = @intFromFloat(b.z * 10.0 + 0.5);
-        log_line("[sweep] dc beta {d} mV: rb {d}.{d} / {d}.{d} = {d} mA => R ~ {d}.{d} Ohm, B<->C is closed\r\n", .{ mv, bp10 / 10, bp10 % 10, bm10 / 10, bm10 % 10, b_ma, z10 / 10, z10 % 10 });
+        const l_mh: u32 = @intFromFloat(@as(f32, @floatFromInt(b.tau_us)) * b.z / 1000.0 + 0.5);
+        log_line("[sweep] dc beta {d} mV: rb {d}.{d} / {d}.{d} = {d} mA => R {d}.{d} Ohm, tau {d} us, L {d} mH\r\n", .{ mv, bp10 / 10, bp10 % 10, bm10 / 10, bm10 % 10, b_ma, z10 / 10, z10 % 10, b.tau_us, l_mh });
     }
+    return if (a_ma >= b_ma)
+        .{ .ma = @intCast(@max(a_ma, 0)), .r = a.z }
+    else
+        .{ .ma = @intCast(@max(b_ma, 0)), .r = b.z };
+}
+
+/// Climb the voltage while the current stays modest. The same ladder is then
+/// safe on a 40 ohm hand wound winding (which needs volts before anything is
+/// visible) and on a 0.03 ohm one (which must not be taken past a fraction of a
+/// volt). Returns the winding resistance, or 0 if no voltage produced current.
+fn dc_ladder() f32 {
+    var v: f32 = 0.25;
+    var r: f32 = 0.0;
+    while (v <= 8.0 + 1e-3) : (v *= 2.0) {
+        const t = dc_test(v);
+        if (t.ma >= 20) r = t.r;
+        if (t.ma > 200) break;
+    }
+    return r;
 }
 
 /// PA0 is set up as an output by the pin block but its level is never written,
@@ -1041,19 +1118,32 @@ fn sweep_report_hardware() void {
 }
 
 fn adc_sweep() void {
-    // 500 Hz is there for motors with a lot of inductance (an air cored linear
-    // motor is mH, not uH: at 2 kHz the impedance is four times higher and the
-    // current four times smaller for the same voltage). 2*500 Hz is still an
-    // octave above anything the 100 Hz demodulator filter passes.
-    const freqs = [_]f32{ 500.0, 1000.0, 2000.0 };
-    // Vector amplitude. 2 V here is 4 V line to line, the most this hardware
-    // has been run at so far.
-    const volts = [_]f32{ 0.25, 0.5, 1.0, 2.0 };
-
     log_line("[sweep] measuring the current path, control interrupt still off\r\n", .{});
     // With the bridge parked at 50% nothing switches: this is the noise floor
     // of the whole chain, and it separates "ADC frozen" from "no current".
     sweep_log(sweep_point(0.0, 1000.0, 0.0, sweep_ticks / 2));
+    sweep_report_hardware();
+
+    // A DC step measures the winding itself - no demodulator, no frequency, no
+    // phase - so it runs first and sizes the sine below. The previous grid
+    // stopped at 2 V because the old log claimed 2 ohm and 512 mA; the DC step
+    // says ~37 ohm, where 2 V is 80 mA, about two ADC counts, invisible in
+    // every frequency at once.
+    const r = dc_ladder();
+    if (r == 0.0) {
+        log_line("[sweep] no DC current at any voltage up to 8 V: the phases are not connected to the bridge. Not a tuning problem.\r\n", .{});
+        probe_dc_cal_pin(1.0);
+        return;
+    }
+    // Aim the sine at a few hundred milliamps, which is plenty of signal for
+    // the demodulator and still gentle on a thin winding.
+    const v_hi: f32 = @min(11.0, @max(1.0, 0.30 * r));
+    const freqs = [_]f32{ 50.0, 100.0, 250.0, 500.0 };
+    const volts = [_]f32{ v_hi / 4.0, v_hi / 2.0, v_hi };
+    log_line("[sweep] R {d} Ohm, so the sine goes up to {d} mV (vector)\r\n", .{
+        @as(u32, @intFromFloat(r + 0.5)),
+        @as(u32, @intFromFloat(v_hi * 1000.0 + 0.5)),
+    });
 
     var pick: ?SweepPoint = null;
     for (freqs) |hz| {
@@ -1081,12 +1171,7 @@ fn adc_sweep() void {
         });
         saliency_scan(p);
     } else {
-        log_line("[sweep] NOTHING visible up to 2 V with a sine; checking with plain DC\r\n", .{});
-        sweep_report_hardware();
-        dc_test(0.5);
-        dc_test(1.0);
-        probe_dc_cal_pin(1.0);
-        log_line("[sweep] no DC current = the path is open, not mistuned. Shunts near 2048 mean the analog side is alive, so look past it: VM at the bridge, the three motor leads, the gate driver.\r\n", .{});
+        log_line("[sweep] a sine still shows nothing although DC current flows: the carrier is too small to demodulate at any of these frequencies.\r\n", .{});
     }
 }
 
