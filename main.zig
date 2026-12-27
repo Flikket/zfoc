@@ -58,8 +58,9 @@ const observer_cfg = hfi.Config{
     .angle_trim = 0.0,
 };
 
-/// UART frame rate = 40 kHz / telemetry_div (400 -> 100 Hz).
-const telemetry_div: u32 = 400;
+/// UART frame rate = ISR rate / telemetry_div (800 -> 50 Hz with the 40 kHz
+/// interrupt, and the long frame still fits in the 115200 baud budget).
+const telemetry_div: u32 = 800;
 
 // ---------------------------------------------------------------------------
 // Global state (filled by the TIM1 CC interrupt, read by main)
@@ -75,6 +76,37 @@ const telemetry = struct {
     var angle_deg10: u32 = 0;
     var err_milli: i32 = 0;
     var hf_ma: u32 = 0;
+    var ia_ma: i32 = 0;
+    var ib_ma: i32 = 0;
+    /// Peak to peak of the measured currents over one telemetry block: this is
+    /// where the injected HF current shows up.
+    var ia_pp: u32 = 0;
+    var ib_pp: u32 = 0;
+    var current_offset_counts: [2]u16 = .{ 0, 0 };
+};
+
+/// min/max of the measured currents since the last telemetry frame.
+const block = struct {
+    var ia_min: f32 = 0.0;
+    var ia_max: f32 = 0.0;
+    var ib_min: f32 = 0.0;
+    var ib_max: f32 = 0.0;
+    var started: bool = false;
+
+    fn update(ia: f32, ib: f32) void {
+        if (!started) {
+            ia_min = ia;
+            ia_max = ia;
+            ib_min = ib;
+            ib_max = ib;
+            started = true;
+            return;
+        }
+        ia_min = @min(ia_min, ia);
+        ia_max = @max(ia_max, ia);
+        ib_min = @min(ib_min, ib);
+        ib_max = @max(ib_max, ib);
+    }
 };
 
 pub fn main() !void {
@@ -160,15 +192,22 @@ pub fn main() !void {
     adv_tim_init(cm.TIM1, 0, pwm_arr);
     cm.TIM1.CR1.CEN = 1; // the ADC is triggered from TIM1 CC3, so start it now
 
-    // --- gate driver is still disabled: measure the current sensor offsets --
-    // (the power stage is Hi-Z, so "zero current" is the offset)
-    const adc_ok = calibrate_current_offsets();
+    // --- gate driver is still disabled: first look at the current sense -----
+    const calib_pre = calibrate_current_offsets();
 
     // --- DRV8301: enable + configure (SPI3) --------------------------------
     cm.GPIOB.ODR.ODR12 = 1;
     for (0..100_000) |_| {}
+    const sr1 = drv8301_cmd.transmit(0b1_0000_00000000001); // status register 1
+    const sr2 = drv8301_cmd.transmit(0b1_0001_00000000010); // status register 2
     _ = drv8301_cmd.transmit(0b0_0010_00101111010); // control register 1
     _ = drv8301_cmd.transmit(0b0_0011_00000001000); // control register 2
+
+    // The amplifiers only settle once the driver is on and the phases are
+    // switching (they drive ~50% duty, so there is no motor current), so the
+    // offsets that are actually used are measured here, not above.
+    for (0..400_000) |_| {}
+    const calib_post: [2]u16 = calibrate_current_offsets() orelse calib_pre orelse .{ 0, 0 };
 
     // --- from here on the HFI observer owns the inverter -------------------
     // TIM1_CC is IRQ 27: NVIC_IPR[27] = 0xE000E400 + 27, bit 27 of ISER0
@@ -176,26 +215,31 @@ pub fn main() !void {
     @as(*u32, @ptrFromInt(0xE000E100)).* |= 1 << 27; // enable
 
     var buf: [256]u8 = @splat(0);
+    const pre = calib_pre orelse .{ 0, 0 };
     usart_transmit(cm.USART2, std.fmt.bufPrint(&buf,
         \\
         \\=== zfoc HFI bring-up ===
-        \\pwm: arr {d}, vdc {d} V, current gain {d} x {d} uOhm
+        \\pwm: arr {d}, vdc {d} V, current {d} x {d} uOhm = {d} mA/count
         \\inject: {d} mV @ {d} Hz, demod lpf {d} Hz
-        \\adc: {s}, offsets {d}.{d:0>3} V / {d}.{d:0>3} V
+        \\adc offsets: driver off {d}/{d}, driver on {d}/{d} counts ({s})
+        \\drv8301: sr1={X} sr2={X}
         \\
     , .{
         pwm_arr,
         @as(u32, @intFromFloat(vdc)),
         @as(u32, @intFromFloat(current_gain)),
         @as(u32, @intFromFloat(shunt_ohm * 1e6)),
+        @as(u32, @intFromFloat(1000.0 * adc_vref / adc_full_scale / (current_gain * shunt_ohm))),
         @as(u32, @intFromFloat(observer_cfg.inject_volts * 1000.0)),
         @as(u32, @intFromFloat(observer_cfg.inject_hz)),
         @as(u32, @intFromFloat(observer_cfg.demod_lpf_hz)),
-        if (adc_ok) "ok" else "NO CONVERSION - check TIM1/ADC trigger",
-        @as(u32, @intFromFloat(current_offset_v[0])),
-        @as(u32, @intFromFloat(@mod(current_offset_v[0], 1.0) * 1000.0)),
-        @as(u32, @intFromFloat(current_offset_v[1])),
-        @as(u32, @intFromFloat(@mod(current_offset_v[1], 1.0) * 1000.0)),
+        pre[0],
+        pre[1],
+        calib_post[0],
+        calib_post[1],
+        if (calib_pre != null) "ok" else "NO CONVERSION, check the ADC trigger",
+        sr1,
+        sr2,
     }) catch "");
 
     // --- telemetry loop ----------------------------------------------------
@@ -217,10 +261,14 @@ pub fn main() !void {
         const deg10 = @atomicLoad(u32, &telemetry.angle_deg10, .monotonic) % 3600;
         const err = @atomicLoad(i32, &telemetry.err_milli, .monotonic);
         const hf_ma = @atomicLoad(u32, &telemetry.hf_ma, .monotonic);
+        const ia_ma = @atomicLoad(i32, &telemetry.ia_ma, .monotonic);
+        const ib_ma = @atomicLoad(i32, &telemetry.ib_ma, .monotonic);
+        const ia_pp = @atomicLoad(u32, &telemetry.ia_pp, .monotonic);
+        const ib_pp = @atomicLoad(u32, &telemetry.ib_pp, .monotonic);
 
         usart_transmit(cm.USART2, std.fmt.bufPrint(&buf,
-            "pos: {d}.{d} deg  err: {d}  hf: {d} mA\n",
-            .{ deg10 / 10, deg10 % 10, err, hf_ma },
+            "pos: {d}.{d} err: {d} hf: {d} ia: {d} iapp: {d} ib: {d} ibpp: {d}\n",
+            .{ deg10 / 10, deg10 % 10, err, hf_ma, ia_ma, ia_pp, ib_ma, ib_pp },
         ) catch "");
     }
 }
@@ -237,21 +285,38 @@ pub fn tim1cc_handler() void {
     const ia = adc_to_amps(adc1_read(), current_offset_v[0]);
     const ib = adc_to_amps(adc2_read(), current_offset_v[1]);
 
+    block.update(ia, ib);
+
     // HFI observer: infer the rotor position, return the voltages to apply
     const v_abc = observer.step(ia, ib);
     set_duty(hfi.svpwm(v_abc, vdc));
 
     isr_ticks +%= 1;
-    if (isr_ticks % telemetry_div == 0) publish_telemetry();
+    if (isr_ticks % telemetry_div == 0) publish_telemetry(ia, ib);
 }
 
-fn publish_telemetry() void {
+fn publish_telemetry(ia: f32, ib: f32) void {
     // @round is a soft-float call on a Cortex-M4F, x + 0.5 is enough here
     const deg10: u32 = @intFromFloat(observer.angleDeg() * 10.0 + 0.5);
     @atomicStore(u32, &telemetry.angle_deg10, deg10, .monotonic);
     @atomicStore(i32, &telemetry.err_milli, @intFromFloat(observer.err * 1000.0), .monotonic);
     @atomicStore(u32, &telemetry.hf_ma, @intFromFloat(observer.mag * 1000.0 + 0.5), .monotonic);
+    @atomicStore(i32, &telemetry.ia_ma, i32_from_milli(ia), .monotonic);
+    @atomicStore(i32, &telemetry.ib_ma, i32_from_milli(ib), .monotonic);
+    @atomicStore(u32, &telemetry.ia_pp, pp_milli(block.ia_min, block.ia_max), .monotonic);
+    @atomicStore(u32, &telemetry.ib_pp, pp_milli(block.ib_min, block.ib_max), .monotonic);
+    block.started = false;
     _ = @atomicRmw(u32, &telemetry.frame, .Add, 1, .release);
+}
+
+fn i32_from_milli(x: f32) i32 {
+    const scaled = x * 1000.0;
+    return @intFromFloat(if (scaled >= 0.0) scaled + 0.5 else scaled - 0.5);
+}
+
+fn pp_milli(lo: f32, hi: f32) u32 {
+    const pp = (hi - lo) * 1000.0;
+    return if (pp <= 0.0) 0 else @intFromFloat(pp + 0.5);
 }
 
 fn adc_to_amps(count: u16, offset_v: f32) f32 {
@@ -271,22 +336,32 @@ fn duty_count(duty: f32) u16 {
     return @intFromFloat(std.math.clamp(duty * arr + 0.5, 2.0, arr - 2.0));
 }
 
-/// Average the two injected ADC channels while the power stage is disabled.
-/// Returns false if the ADC never converted (wrong trigger, clock, ...).
-fn calibrate_current_offsets() bool {
+/// Average both injected ADC channels and store the result as the
+/// zero-current reference. Returns the raw counts, or null if the ADC never
+/// converted (wrong trigger, clock, ...).
+///
+/// Note: the DRV8301 current sense amplifiers do NOT necessarily output their
+/// zero-current value while the gate driver is disabled, so this has to be
+/// called again once the driver is enabled and switching (with the phases at
+/// 50% duty, i.e. zero volts, so no current flows).
+fn calibrate_current_offsets() ?[2]u16 {
     const samples = 512;
     var sum: [2]u32 = .{ 0, 0 };
     for (0..samples) |_| {
-        const a = adc_read_timeout(cm.ADC1) orelse return false;
-        const b = adc_read_timeout(cm.ADC2) orelse return false;
+        const a = adc_read_timeout(cm.ADC1) orelse return null;
+        const b = adc_read_timeout(cm.ADC2) orelse return null;
         sum[0] += a;
         sum[1] += b;
     }
-    current_offset_v = .{
-        adc_vref * @as(f32, @floatFromInt(sum[0])) / @as(f32, @floatFromInt(samples)) / adc_full_scale,
-        adc_vref * @as(f32, @floatFromInt(sum[1])) / @as(f32, @floatFromInt(samples)) / adc_full_scale,
+    const counts: [2]u16 = .{
+        @intCast(sum[0] / samples),
+        @intCast(sum[1] / samples),
     };
-    return sum[0] != 0 and sum[1] != 0;
+    current_offset_v = .{
+        adc_vref * @as(f32, @floatFromInt(counts[0])) / adc_full_scale,
+        adc_vref * @as(f32, @floatFromInt(counts[1])) / adc_full_scale,
+    };
+    return counts;
 }
 
 /// Bounded version of adc_read(): ~1 ms of waiting at 168 MHz.
