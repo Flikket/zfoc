@@ -21,7 +21,7 @@
 //! The boot banner is printed at start up and repeated every ~12 s, so it also
 //! shows up if the serial port is opened after the board was reset.
 //!
-//! Interesting knobs live in `observer_cfg` below.
+//! Interesting knobs live in `observer_config()` below.
 
 const std = @import("std");
 const cm = @import("f405_2.zig");
@@ -42,14 +42,15 @@ comptime {
 // Tunables
 // ---------------------------------------------------------------------------
 
-/// TIM1 is centre aligned, PSC = 0.
-const pwm_arr: u16 = 2100 - 1;
+/// Target control interrupt rate. The real one is derived from the actual TIM1
+/// clock in setup_timing(), so the firmware behaves the same at 168 MHz and in
+/// the 16 MHz fallback (where ARR shrinks to keep the rate).
+const target_isr_hz: f32 = 20_000.0;
 
-/// APB2 prescaler is /4 (see init()), so PCLK2 = 42 MHz and the TIM1 clock is
-/// 2*PCLK2 = 84 MHz. One centre aligned period is 2*ARR/84e6 ~ 50 us, i.e. the
-/// control interrupt runs at ~20 kHz.
-const timer_clock_hz: f32 = 84e6;
-const isr_hz: f32 = timer_clock_hz / (2.0 * @as(f32, @floatFromInt(pwm_arr + 1)));
+/// TIM1 is centre aligned, PSC = 0, one interrupt per PWM period.
+/// Both are computed at start up from clocks.timer1_hz().
+var pwm_arr: u16 = 2100 - 1;
+var isr_hz: f32 = 20_000.0;
 
 /// DC bus voltage used to scale the phase voltages into PWM duties [V].
 /// The HFI observer does not need it to be exact (it only scales the
@@ -62,8 +63,9 @@ const adc_full_scale: f32 = 4096.0;
 const current_gain: f32 = 40.0; // DRV8301 amplifier gain
 const shunt_ohm: f32 = 0.0005; // 0.5 mOhm
 
-const observer_cfg = hfi.Config{
-    .sample_hz = isr_hz, // ~20 kHz
+fn observer_config(sample_hz: f32) hfi.Config {
+    return .{
+    .sample_hz = sample_hz,
     .inject_hz = 1_000.0,
     // 0.5 V at 1 kHz into ~120 uH is ~0.7 A of HF current. Raise it if `hf`
     // in the UART frame is too small/noisy, lower it if the motor sings too
@@ -74,12 +76,13 @@ const observer_cfg = hfi.Config{
     .pll_ki = 12_000.0,
     .saliency_sign = 1.0,
     .angle_trim = 0.0,
-};
+    };
+}
 
 const uart_baud: u32 = 115200;
 
 /// UART frame rate = isr_hz / telemetry_div (400 -> 50 Hz at 20 kHz).
-const telemetry_div: u32 = 400;
+var telemetry_div: u32 = 400;
 
 /// Repeat the boot banner every N telemetry frames (50 Hz * 12 s).
 const banner_period: u32 = 600;
@@ -88,7 +91,7 @@ const banner_period: u32 = 600;
 // Global state (filled by the TIM1 CC interrupt, read by main)
 // ---------------------------------------------------------------------------
 
-var observer = hfi.Observer.init(observer_cfg);
+var observer: hfi.Observer = undefined; // initialised in main() by setup_timing()
 var current_offset_v: [2]f32 = .{ 0.85, 0.85 };
 var isr_ticks: u32 = 0;
 
@@ -147,8 +150,27 @@ const info = struct {
     var drv_sr2: u16 = 0;
 };
 
+/// Derive the PWM period, the interrupt rate and the observer tuning from the
+/// clock tree that actually ended up active.
+fn setup_timing() void {
+    const timer_hz = clocks.timer1_hz();
+
+    // centre aligned: isr = timer / (2 * (ARR + 1))
+    var arr_f = timer_hz / (2.0 * target_isr_hz) - 1.0;
+    if (arr_f < 199.0) arr_f = 199.0; // keep at least 200 counts of resolution
+    if (arr_f > 4199.0) arr_f = 4199.0;
+    pwm_arr = @intFromFloat(arr_f + 0.5);
+
+    isr_hz = timer_hz / (2.0 * @as(f32, @floatFromInt(pwm_arr + 1)));
+    telemetry_div = @intFromFloat(isr_hz / 50.0 + 0.5);
+    if (telemetry_div == 0) telemetry_div = 1;
+
+    observer = hfi.Observer.init(observer_config(isr_hz));
+}
+
 pub fn main() !void {
-    clocks.init(); // bounded: falls back to HSI instead of hanging
+    clocks.init();
+    setup_timing(); // bounded: falls back to HSI instead of hanging
 
     // The FPU is already on (reset_handler does it before any f32 code can
     // run); keep this as a belt-and-braces repeat for the case the startup
@@ -164,11 +186,13 @@ pub fn main() !void {
     cm.GPIOA.AFRL.AFRL2 = 7;
     cm.GPIOA.AFRL.AFRL3 = 7;
     uart.init(uart.USART2, clocks.apb1_hz(), 115200);
-    log_line("\r\n[boot] alive: sysclk {d} MHz ({s}), apb1 {d} MHz, tim1 {d} Hz\r\n", .{
+    log_line("\r\n[boot] alive: sysclk {d} MHz ({s}), apb1 {d} MHz, tim1 {d} MHz, isr {d} Hz (arr {d})\r\n", .{
         @as(u32, @intFromFloat(clocks.sysclk_hz / 1e6)),
         clocks.name(),
         @as(u32, @intFromFloat(clocks.apb1_hz() / 1e6)),
+        @as(u32, @intFromFloat(clocks.timer1_hz() / 1e6)),
         @as(u32, @intFromFloat(isr_hz)),
+        pwm_arr,
     });
     if (clocks.source != .hse)
         log_line("[boot] WARNING: {s} - crystal did not start or PLL did not lock\r\n", .{clocks.name()});
@@ -331,12 +355,12 @@ pub fn tim1cc_handler() void {
 
     // Never block in here: a dead ADC (wrong trigger, clock, ...) must not
     // freeze the firmware, otherwise nothing at all reaches the UART.
-    const raw_a = adc_read_fast(cm.ADC1) orelse {
+    const raw_a = adc_read_fast(adc1_base) orelse {
         isr_diag.adc_misses +%= 1;
         if (isr_ticks % telemetry_div == 0) publish_telemetry();
         return;
     };
-    const raw_b = adc_read_fast(cm.ADC2) orelse {
+    const raw_b = adc_read_fast(adc2_base) orelse {
         isr_diag.adc_misses +%= 1;
         if (isr_ticks % telemetry_div == 0) publish_telemetry();
         return;
@@ -418,8 +442,8 @@ fn calibrate_current_offsets() ?[2]u16 {
     const samples = 512;
     var sum: [2]u32 = .{ 0, 0 };
     for (0..samples) |_| {
-        const a = adc_read_timeout(cm.ADC1, 400_000) orelse return null;
-        const b = adc_read_timeout(cm.ADC2, 400_000) orelse return null;
+        const a = adc_read_timeout(adc1_base, 400_000) orelse return null;
+        const b = adc_read_timeout(adc2_base, 400_000) orelse return null;
         sum[0] += a;
         sum[1] += b;
     }
@@ -434,19 +458,37 @@ fn calibrate_current_offsets() ?[2]u16 {
     return counts;
 }
 
-/// Bounded ADC read, safe to use from the interrupt: ~10 us at most.
-fn adc_read_fast(adc: type) ?u16 {
-    return adc_read_timeout(adc, 400);
+// Raw volatile register access for everything that polls a status bit. The
+// generated register map has no volatile qualifiers, so a `while (SR.JEOC == 0)`
+// loop gets its load hoisted out of the loop and the firmware polls a stale
+// value forever. Stores are fine either way, reads in loops are not.
+fn mem_ld(addr: usize) u32 {
+    return @as(*volatile u32, @ptrFromInt(addr)).*;
 }
 
-fn adc_read_timeout(adc: type, iterations: u32) ?u16 {
+fn mem_st(addr: usize, value: u32) void {
+    @as(*volatile u32, @ptrFromInt(addr)).* = value;
+}
+
+const adc1_base: usize = 0x40012000;
+const adc2_base: usize = 0x40012100;
+const adc_sr: usize = 0x00;
+const adc_jdr1: usize = 0x3C;
+const adc_jeoc: u32 = 1 << 2;
+
+/// Bounded ADC read, safe to use from the interrupt: ~10 us at most.
+fn adc_read_fast(adc_base: usize) ?u16 {
+    return adc_read_timeout(adc_base, 400);
+}
+
+fn adc_read_timeout(adc_base: usize, iterations: u32) ?u16 {
     var timeout = iterations;
-    while (adc.SR.JEOC == 0) {
+    while (mem_ld(adc_base + adc_sr) & adc_jeoc == 0) {
         timeout -= 1;
         if (timeout == 0) return null;
     }
-    adc.SR.JEOC = 0;
-    return adc.JDR1.JDATA;
+    mem_st(adc_base + adc_sr, mem_ld(adc_base + adc_sr) & ~adc_jeoc); // clear JEOC
+    return @truncate(mem_ld(adc_base + adc_jdr1));
 }
 
 // ---------------------------------------------------------------------------
@@ -482,11 +524,11 @@ fn send_banner() void {
         @as(u32, @intFromFloat(current_gain)),
         @as(u32, @intFromFloat(shunt_ohm * 1e6)),
         @as(u32, @intFromFloat(1000.0 * adc_vref / adc_full_scale / (current_gain * shunt_ohm))),
-        @as(u32, @intFromFloat(observer_cfg.inject_volts * 1000.0)),
-        @as(u32, @intFromFloat(observer_cfg.inject_hz)),
-        @as(u32, @intFromFloat(observer_cfg.demod_lpf_hz)),
-        @as(u32, @intFromFloat(observer_cfg.pll_kp)),
-        @as(u32, @intFromFloat(observer_cfg.pll_ki)),
+        @as(u32, @intFromFloat(observer_config(isr_hz).inject_volts * 1000.0)),
+        @as(u32, @intFromFloat(observer_config(isr_hz).inject_hz)),
+        @as(u32, @intFromFloat(observer_config(isr_hz).demod_lpf_hz)),
+        @as(u32, @intFromFloat(observer_config(isr_hz).pll_kp)),
+        @as(u32, @intFromFloat(observer_config(isr_hz).pll_ki)),
         pre[0],
         pre[1],
         info.calib_post[0],
@@ -507,10 +549,10 @@ const drv8301_cmd = packed struct(u16) {
 
     fn transmit(frame: u16) ?u16 {
         cm.GPIOC.BSRR.BR13 = 1; // nSCS low
-        _ = spi_transmit(cm.SPI3, frame);
+        _ = spi_transmit(frame);
         cm.GPIOC.BSRR.BS13 = 1; // nSCS high
         cm.GPIOC.BSRR.BR13 = 1; // nSCS low
-        const x = spi_transmit(cm.SPI3, 0xFFFF);
+        const x = spi_transmit(0xFFFF);
         cm.GPIOC.BSRR.BS13 = 1; // nSCS high
         return x;
     }
@@ -530,29 +572,36 @@ fn spi_init(spi: type) void {
     spi.CR1.SPE = 1;
 }
 
-/// Bounded SPI transfer. Every wait has a timeout: an unresponsive slave (not
-/// powered, wrong mode, ...) must not be able to hang the firmware before the
-/// UART says anything.
-fn spi_transmit(spi: type, tx: u16) ?u16 {
+const spi3_base: usize = 0x40003C00;
+const spi_sr: usize = 0x08;
+const spi_dr: usize = 0x0C;
+const spi_rxne: u32 = 1 << 0;
+const spi_txe: u32 = 1 << 1;
+const spi_bsy: u32 = 1 << 7;
+
+/// Bounded SPI transfer, raw volatile access. Every wait has a timeout: an
+/// unresponsive slave (not powered, wrong mode, ...) must not be able to hang
+/// the firmware before the UART says anything.
+fn spi_transmit(tx: u16) ?u16 {
     var t: u32 = 100_000;
-    while (spi.SR.TXE == 0) {
+    while (mem_ld(spi3_base + spi_sr) & spi_txe == 0) {
         t -= 1;
         if (t == 0) return null;
     }
-    spi.DR.DR = tx;
+    mem_st(spi3_base + spi_dr, tx);
 
     t = 100_000;
-    while (spi.SR.BSY == 1) {
+    while (mem_ld(spi3_base + spi_sr) & spi_bsy != 0) {
         t -= 1;
         if (t == 0) return null;
     }
 
     t = 100_000;
-    while (spi.SR.RXNE == 0) {
+    while (mem_ld(spi3_base + spi_sr) & spi_rxne == 0) {
         t -= 1;
         if (t == 0) return null;
     }
-    return spi.DR.*.DR;
+    return @truncate(mem_ld(spi3_base + spi_dr));
 }
 
 // ---------------------------------------------------------------------------
