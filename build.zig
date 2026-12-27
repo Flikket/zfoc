@@ -46,6 +46,38 @@ pub fn build(b: *std.Build) !void {
     elf.link_function_sections = true;
     b.installArtifact(elf);
 
+    // --- uart probe: minimal firmware, see probe.zig -----------------------
+    const probe = b.addExecutable(.{
+        .name = "probe.elf",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("probe.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+        .linkage = .static,
+    });
+    probe.entry = .{ .symbol_name = "reset_handler" };
+    probe.setLinkerScript(b.path("linker.ld"));
+    probe.link_gc_sections = true;
+    probe.link_data_sections = true;
+    probe.link_function_sections = true;
+    const probe_step = b.step("probe", "Build the minimal uart probe firmware");
+    probe_step.dependOn(&b.addInstallArtifact(probe, .{}).step);
+
+    const probe_flash = b.step("probe-flash", "Build and flash the uart probe");
+    const probe_flash_argv = [_][:0]const u8{
+        "C:\\ST\\STM32CubeCLT_1.17.0\\STM32CubeProgrammer\\bin\\STM32_Programmer_CLI.exe",
+        "--connect",
+        "port=swd",
+        "shared",
+        "--download",
+        ".\\zig-out\\bin\\probe.elf",
+        "--hardRst",
+        "--start",
+    };
+    probe_flash.dependOn(&probe.step);
+    probe_flash.dependOn(&b.addSystemCommand(&probe_flash_argv).step);
+
     const flash = b.step("flash", "");
     const flash_argv = [_][:0]const u8{
         "C:\\ST\\STM32CubeCLT_1.17.0\\STM32CubeProgrammer\\bin\\STM32_Programmer_CLI.exe",

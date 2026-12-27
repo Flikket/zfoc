@@ -137,8 +137,25 @@ fn default_handler1() void {
 }
 
 export fn reset_handler() void {
-    if (_sbss != _ebss) @memset(@as([*]u8, @ptrCast(@constCast(&_sbss)))[0 .. @intFromPtr(&_ebss) - @intFromPtr(&_sbss)], 0x00);
-    if (_sdata != _edata) @memcpy(@as([*]u8, @ptrCast(@constCast(&_sdata)))[0 .. @intFromPtr(&_edata) - @intFromPtr(&_sdata)], @as([*]u8, @ptrCast(@constCast(&_sidata)))[0..]);
+    // Zero .bss and copy .data from flash.
+    //
+    // Written as explicit volatile byte loops on purpose: the previous
+    // `if (_sbss != _ebss) @memset(...)` version compared the *contents* of the
+    // linker symbols instead of their addresses, and recent optimisation
+    // changed it into "nothing at all" - the built image then had no .bss/.data
+    // initialisation whatsoever, so every global started out as whatever was
+    // left in RAM. Volatile stores cannot be removed by the optimiser.
+    const bss: [*]volatile u8 = @ptrFromInt(@intFromPtr(&_sbss));
+    var i: usize = 0;
+    const bss_len = @intFromPtr(&_ebss) - @intFromPtr(&_sbss);
+    while (i < bss_len) : (i += 1) bss[i] = 0;
+
+    const dst: [*]volatile u8 = @ptrFromInt(@intFromPtr(&_sdata));
+    const src: [*]const u8 = @ptrFromInt(@intFromPtr(&_sidata));
+    const data_len = @intFromPtr(&_edata) - @intFromPtr(&_sdata);
+    i = 0;
+    while (i < data_len) : (i += 1) dst[i] = src[i];
+
     root.main() catch default_handler();
     while (true) {}
 }

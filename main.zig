@@ -26,6 +26,8 @@
 const std = @import("std");
 const cm = @import("f405_2.zig");
 const hfi = @import("hfi.zig");
+const clocks = @import("clocks.zig");
+const uart = @import("uart.zig");
 
 comptime {
     _ = cm; // pulls in the vector table and reset_handler
@@ -139,7 +141,7 @@ const info = struct {
 };
 
 pub fn main() !void {
-    init(); // 168 MHz clock tree
+    clocks.init(); // bounded: falls back to HSI instead of hanging
 
     @as(*u32, @ptrFromInt(0xE000ED88)).* |= 0x00F00000; // FPU enable
 
@@ -151,8 +153,17 @@ pub fn main() !void {
     cm.GPIOA.MODER.MODER3 = 0b10; // PA3 = RX
     cm.GPIOA.AFRL.AFRL2 = 7;
     cm.GPIOA.AFRL.AFRL3 = 7;
-    usart_init(cm.USART2, 42e+6, 115200);
-    log_line("\n[boot] alive: sysclk 168 MHz, tim1 {d} Hz, uart 115200\n", .{@as(u32, @intFromFloat(isr_hz))});
+    uart.init(cm.USART2, clocks.apb1_hz(), 115200);
+    log_line("\r\n[boot] alive: sysclk {d} MHz ({s}), apb1 {d} MHz, tim1 {d} Hz\r\n", .{
+        @as(u32, @intFromFloat(clocks.sysclk_hz / 1e6)),
+        clocks.name(),
+        @as(u32, @intFromFloat(clocks.apb1_hz() / 1e6)),
+        @as(u32, @intFromFloat(isr_hz)),
+    });
+    if (clocks.source != .hse)
+        log_line("[boot] WARNING: {s} - crystal did not start or PLL did not lock\r\n", .{clocks.name()});
+    if (clocks.sysclk_hz != 168e6)
+        log_line("[boot] WARNING: not 168 MHz, the HFI/FOC tuning below is invalid\r\n", .{});
 
     cm.RCC.AHB1ENR.GPIOBEN = 1;
     cm.RCC.AHB1ENR.GPIOCEN = 1;
@@ -162,7 +173,7 @@ pub fn main() !void {
     cm.RCC.APB2ENR.TIM1EN = 1;
     cm.RCC.APB2ENR.ADC1EN = 1;
     cm.RCC.APB2ENR.ADC2EN = 1;
-    log_line("[boot] step 1/7: clocks + uart done\n", .{});
+    log_line("[boot] step 1/7: clocks + uart done\r\n", .{});
 
     // ADC clock: the register map has no ADCPRE field, so set it raw.
     // ADCPRE = /4 -> 10.5 MHz (the ADC is specified up to 36 MHz).
@@ -191,7 +202,7 @@ pub fn main() !void {
     cm.GPIOC.AFRH.AFRH11 = 6;
     cm.GPIOC.AFRH.AFRH12 = 6;
     spi_init(cm.SPI3);
-    log_line("[boot] step 2/7: drv8301 pins + spi3 init done\n", .{});
+    log_line("[boot] step 2/7: drv8301 pins + spi3 init done\r\n", .{});
 
     // Current sense inputs: PC0 -> ADC1 injected ch10, PC1 -> ADC2 injected ch11
     cm.GPIOC.MODER.MODER0 = 0b11;
@@ -225,34 +236,34 @@ pub fn main() !void {
     cm.RCC.APB2RSTR.TIM1RST = 0;
     adv_tim_init(cm.TIM1, 0, pwm_arr);
     cm.TIM1.CR1.CEN = 1; // the ADC is triggered from TIM1, so start it now
-    log_line("[boot] step 3/7: tim1 + adc started, duty 50%\n", .{});
+    log_line("[boot] step 3/7: tim1 + adc started, duty 50%\r\n", .{});
 
     // --- gate driver is still disabled: first look at the current sense -----
-    log_line("[boot] step 4/7: adc offsets, driver off ...\n", .{});
+    log_line("[boot] step 4/7: adc offsets, driver off ...\r\n", .{});
     info.calib_pre = calibrate_current_offsets();
     if (info.calib_pre) |c| {
-        log_line("[boot] adc offsets (driver off): {d}/{d} counts\n", .{ c[0], c[1] });
+        log_line("[boot] adc offsets (driver off): {d}/{d} counts\r\n", .{ c[0], c[1] });
     } else {
-        log_line("[boot] adc offsets (driver off): NO CONVERSION!\n", .{});
+        log_line("[boot] adc offsets (driver off): NO CONVERSION!\r\n", .{});
     }
 
     // --- DRV8301: enable + configure (SPI3) --------------------------------
-    log_line("[boot] step 5/7: drv8301 enable + spi ...\n", .{});
+    log_line("[boot] step 5/7: drv8301 enable + spi ...\r\n", .{});
     cm.GPIOB.ODR.ODR12 = 1;
-    delay_ms(10);
+    clocks.delay_ms(10);
     info.drv_sr1 = drv8301_cmd.transmit(0b1_0000_00000000001) orelse 0xDEAD; // status register 1
     info.drv_sr2 = drv8301_cmd.transmit(0b1_0001_00000000010) orelse 0xDEAD; // status register 2
     _ = drv8301_cmd.transmit(0b0_0010_00101111010); // control register 1
     _ = drv8301_cmd.transmit(0b0_0011_00000001000); // control register 2
-    log_line("[boot] drv8301 sr1={X} sr2={X} (DEAD = spi timeout)\n", .{ info.drv_sr1, info.drv_sr2 });
+    log_line("[boot] drv8301 sr1={X} sr2={X} (DEAD = spi timeout)\r\n", .{ info.drv_sr1, info.drv_sr2 });
 
     // The amplifiers only settle once the driver is on and the phases are
     // switching (they drive 50% duty, so there is no motor current), so the
     // offsets that are actually used are measured here, not above.
-    log_line("[boot] step 6/7: adc offsets, driver on ...\n", .{});
-    delay_ms(50);
+    log_line("[boot] step 6/7: adc offsets, driver on ...\r\n", .{});
+    clocks.delay_ms(50);
     info.calib_post = calibrate_current_offsets() orelse info.calib_pre orelse .{ 0, 0 };
-    log_line("[boot] adc offsets (driver on): {d}/{d} counts\n", .{ info.calib_post[0], info.calib_post[1] });
+    log_line("[boot] adc offsets (driver on): {d}/{d} counts\r\n", .{ info.calib_post[0], info.calib_post[1] });
 
     send_banner();
 
@@ -260,7 +271,7 @@ pub fn main() !void {
     // TIM1_CC is IRQ 27: NVIC_IPR[27] = 0xE000E400 + 27, bit 27 of ISER0
     @as(*u8, @ptrFromInt(0xE000E41B)).* = 0x20; // priority
     @as(*u32, @ptrFromInt(0xE000E100)).* |= 1 << 27; // enable
-    log_line("[boot] step 7/7: irq on, hfi running\n", .{});
+    log_line("[boot] step 7/7: irq on, hfi running\r\n", .{});
 
     // --- telemetry loop ----------------------------------------------------
     var seen: u32 = 0;
@@ -274,7 +285,7 @@ pub fn main() !void {
             // This line must never appear in a working setup.
             if (idle == 100_000_000) {
                 idle = 0;
-                log_line("[boot] no telemetry from the control interrupt\n", .{});
+                log_line("[boot] no telemetry from the control interrupt\r\n", .{});
             }
             continue;
         }
@@ -292,7 +303,7 @@ pub fn main() !void {
         const ib_pp = @atomicLoad(u32, &telemetry.ib_pp, .monotonic);
         const misses = @atomicLoad(u32, &telemetry.adc_misses, .monotonic);
 
-        log_line("pos: {d}.{d} err: {d} hf: {d} ia: {d} iapp: {d} ib: {d} ibpp: {d} miss: {d}\n", .{
+        log_line("pos: {d}.{d} err: {d} hf: {d} ia: {d} iapp: {d} ib: {d} ibpp: {d} miss: {d}\r\n", .{
             deg10 / 10, deg10 % 10, err, hf_ma, ia_ma, ia_pp, ib_ma, ib_pp, misses,
         });
     }
@@ -337,10 +348,11 @@ pub fn tim1cc_handler() void {
 
 fn publish_telemetry() void {
     // @round is a soft-float call on a Cortex-M4F, x + 0.5 is enough here
-    const deg10: u32 = @intFromFloat(observer.angleDeg() * 10.0 + 0.5);
+    const deg = finite(observer.angleDeg(), 0.0);
+    const deg10: u32 = @intFromFloat(deg * 10.0 + 0.5);
     @atomicStore(u32, &telemetry.angle_deg10, deg10, .monotonic);
-    @atomicStore(i32, &telemetry.err_milli, @intFromFloat(observer.err * 1000.0), .monotonic);
-    @atomicStore(u32, &telemetry.hf_ma, @intFromFloat(observer.mag * 1000.0 + 0.5), .monotonic);
+    @atomicStore(i32, &telemetry.err_milli, @intFromFloat(finite(observer.err, 0.0) * 1000.0), .monotonic);
+    @atomicStore(u32, &telemetry.hf_ma, @intFromFloat(finite(observer.mag, 0.0) * 1000.0 + 0.5), .monotonic);
     @atomicStore(i32, &telemetry.ia_ma, milli(isr_diag.ia), .monotonic);
     @atomicStore(i32, &telemetry.ib_ma, milli(isr_diag.ib), .monotonic);
     @atomicStore(u32, &telemetry.ia_pp, milli_pp(block.ia_min, block.ia_max), .monotonic);
@@ -350,13 +362,19 @@ fn publish_telemetry() void {
     _ = @atomicRmw(u32, &telemetry.frame, .Add, 1, .release);
 }
 
+/// Uninitialised RAM / a divergent observer must never turn into an integer
+/// conversion of NaN or infinity (that is UB in a ReleaseFast build).
+fn finite(x: f32, fallback: f32) f32 {
+    return if (std.math.isFinite(x)) x else fallback;
+}
+
 fn milli(x: f32) i32 {
-    const scaled = x * 1000.0;
+    const scaled = finite(x, 0.0) * 1000.0;
     return @intFromFloat(if (scaled >= 0.0) scaled + 0.5 else scaled - 0.5);
 }
 
 fn milli_pp(lo: f32, hi: f32) u32 {
-    const pp = (hi - lo) * 1000.0;
+    const pp = (finite(hi, 0.0) - finite(lo, 0.0)) * 1000.0;
     return if (pp <= 0.0) 0 else @intFromFloat(pp + 0.5);
 }
 
@@ -374,7 +392,8 @@ fn duty_count(duty: f32) u16 {
     // timer compare event, with a compare value of exactly ARR (100%) or 0 it
     // might never come.
     const arr: f32 = @floatFromInt(pwm_arr);
-    return @intFromFloat(std.math.clamp(duty * arr + 0.5, 2.0, arr - 2.0));
+    const clamped = std.math.clamp(finite(duty, 0.5) * arr + 0.5, 2.0, arr - 2.0);
+    return @intFromFloat(clamped);
 }
 
 /// Average both injected ADC channels and store the result as the
@@ -425,14 +444,13 @@ fn adc_read_timeout(adc: type, iterations: u32) ?u16 {
 // ---------------------------------------------------------------------------
 
 fn log_line(comptime fmt: []const u8, args: anytype) void {
-    var buf: [200]u8 = undefined;
-    usart_transmit(cm.USART2, std.fmt.bufPrint(&buf, fmt, args) catch "");
+    uart.print(cm.USART2, fmt, args);
 }
 
 fn send_banner() void {
     var buf: [256]u8 = undefined;
     const pre = info.calib_pre orelse .{ 0, 0 };
-    usart_transmit(cm.USART2, std.fmt.bufPrint(&buf,
+    uart.write(cm.USART2, std.fmt.bufPrint(&buf,
         \\=== zfoc HFI bring-up ===
         \\pwm arr {d} @ {d} Hz, vdc {d} V, current {d} x {d} uOhm = {d} mA/count
         \\inject {d} mV @ {d} Hz, demod lpf {d} Hz, pll {d}/{d}
@@ -597,114 +615,3 @@ fn adv_tim_set_duty(tim: type, a_cnt: u16, b_cnt: u16, c_cnt: u16) void {
 // ---------------------------------------------------------------------------
 // USART
 // ---------------------------------------------------------------------------
-
-fn usart_init(usart: type, freq_ck: comptime_float, baud: comptime_float) void {
-    const brr = freq_ck / baud / 16.0;
-
-    usart.CR1.* = @bitCast(@as(u32, 0));
-    usart.CR2.* = @bitCast(@as(u32, 0));
-    usart.CR3.* = @bitCast(@as(u32, 0));
-    usart.BRR.DIV_Mantissa = @trunc(brr);
-    usart.BRR.DIV_Fraction = @round(16 * (brr - @trunc(brr)));
-    usart.CR1.RE = 1;
-    usart.CR1.TE = 1;
-    usart.CR1.UE = 1;
-}
-
-fn usart_transmit(usart: type, buf: []const u8) void {
-    for (buf) |char| {
-        while (usart.SR.TXE == 0) {}
-        usart.DR.DR = char;
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Delay
-// ---------------------------------------------------------------------------
-
-/// Busy wait that the optimizer cannot remove (a plain `for (0..N) |_| {}` is
-/// deleted in ReleaseFast). One iteration is a volatile store + loop, ~4 cycles
-/// at 168 MHz.
-var delay_sink: u32 = 0;
-
-fn delay_loops(n: u32) void {
-    var i: u32 = 0;
-    while (i < n) : (i += 1) {
-        @as(*volatile u32, &delay_sink).* = i;
-    }
-}
-
-fn delay_ms(ms: u32) void {
-    delay_loops(ms *% 42_000);
-}
-
-// ---------------------------------------------------------------------------
-// Clock tree: HSE 8 MHz -> PLL -> 168 MHz
-// ---------------------------------------------------------------------------
-
-fn init() void {
-    const m = 8;
-    const n = 336;
-    const p = 2;
-    const q = 7;
-
-    const rcc = cm.RCC;
-
-    rcc.CR.HSION = 1;
-    while (rcc.CR.HSIRDY == 0) {}
-
-    rcc.CFGR.SW1 = 0;
-    rcc.CFGR.SW0 = 0;
-    while (rcc.CFGR.SWS1 != 0 and rcc.CFGR.SWS0 != 0) {}
-
-    rcc.CR.PLLON = 0;
-    while (rcc.CR.PLLRDY != 0) {}
-
-    rcc.CR.HSEON = 1;
-    while (rcc.CR.HSERDY == 0) {}
-
-    rcc.APB1ENR.PWREN = 1;
-
-    cm.FLASH.ACR.LATENCY = 5;
-    cm.FLASH.ACR.ICEN = 1;
-    cm.FLASH.ACR.DCEN = 1;
-    cm.FLASH.ACR.PRFTEN = 1;
-
-    rcc.CFGR.HPRE = 0;
-    rcc.CFGR.PPRE1 = 0b101;
-    rcc.CFGR.PPRE2 = 0b101;
-
-    rcc.PLLCFGR.PLLM0 = 1 & (m >> 0);
-    rcc.PLLCFGR.PLLM1 = 1 & (m >> 1);
-    rcc.PLLCFGR.PLLM2 = 1 & (m >> 2);
-    rcc.PLLCFGR.PLLM3 = 1 & (m >> 3);
-    rcc.PLLCFGR.PLLM4 = 1 & (m >> 4);
-    rcc.PLLCFGR.PLLM5 = 1 & (m >> 5);
-
-    rcc.PLLCFGR.PLLN0 = 1 & (n >> 0);
-    rcc.PLLCFGR.PLLN1 = 1 & (n >> 1);
-    rcc.PLLCFGR.PLLN2 = 1 & (n >> 2);
-    rcc.PLLCFGR.PLLN3 = 1 & (n >> 3);
-    rcc.PLLCFGR.PLLN4 = 1 & (n >> 4);
-    rcc.PLLCFGR.PLLN5 = 1 & (n >> 5);
-    rcc.PLLCFGR.PLLN6 = 1 & (n >> 6);
-    rcc.PLLCFGR.PLLN7 = 1 & (n >> 7);
-    rcc.PLLCFGR.PLLN8 = 1 & (n >> 8);
-
-    rcc.PLLCFGR.PLLP0 = (((p - 2) / 2) >> 0);
-    rcc.PLLCFGR.PLLP1 = (((p - 2) / 2) >> 1);
-
-    rcc.PLLCFGR.PLLQ0 = 1 & (q >> 0);
-    rcc.PLLCFGR.PLLQ1 = 1 & (q >> 1);
-    rcc.PLLCFGR.PLLQ2 = 1 & (q >> 2);
-    rcc.PLLCFGR.PLLQ3 = 1 & (q >> 3);
-
-    rcc.PLLCFGR.PLLSRC = 1;
-
-    rcc.CR.PLLON = 1;
-    while (rcc.CR.PLLRDY == 0) {}
-
-    rcc.CFGR.SW1 = 1;
-    rcc.CFGR.SW0 = 0;
-    while (rcc.CFGR.SWS1 != 1 and rcc.CFGR.SWS0 != 0) {}
-}
