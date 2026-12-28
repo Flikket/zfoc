@@ -1371,7 +1371,11 @@ fn phase_scan() void {
         const src = ma[pr[0]];
         const snk = ma[pr[1]];
         const nm = phase_names[worst];
-        if (src < 20 and snk < 20) {
+        // A tenth of a healthy direction is not "one weak device", it is a phase
+        // that is not carrying current at all - the same statement the earlier
+        // logs made with a bare 20 mA threshold, which let 52 mA read as a dead
+        // lower device instead of an open phase.
+        if (src * 10 < best_sum and snk * 10 < best_sum) {
             info.phase_missing = @intCast(worst);
             log_line("[sweep] PHASE {s} IS NOT IN THE CIRCUIT: {d}/{d} mA both ways, {d} mA is normal.\r\n", .{ nm, src, snk, best_sum / 2 });
         } else if (src * 3 < snk) {
