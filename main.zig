@@ -52,10 +52,15 @@ const target_isr_hz: f32 = 20_000.0;
 var pwm_arr: u16 = 2100 - 1;
 var isr_hz: f32 = 20_000.0;
 
+const build_options = @import("build_options");
+
 /// DC bus voltage used to scale the phase voltages into PWM duties [V].
-/// The HFI observer does not need it to be exact (it only scales the
-/// amplitude of the injected current), but the closer the better.
-const vdc: f32 = 20.0;
+/// -Dvdc=18 when the bench supply runs at 18 V. This is not cosmetic: every
+/// voltage printed by the sweep is the *commanded* one, and at 12 V against a
+/// 20 V assumption the bridge was actually being asked for 0.6x that. Changing
+/// the supply therefore moved every current in the log and made a healing joint
+/// look like a repaired board.
+const vdc: f32 = build_options.vdc;
 
 /// Current sense chain: i = (adc_volts - offset) / (gain * shunt).
 const adc_vref: f32 = 3.3;
@@ -1145,6 +1150,9 @@ const IvFit = struct {
     /// Highest point of the run, so the caller knows it left the knee behind.
     v_top: f32 = 0.0,
     amps_top: f32 = 0.0,
+    /// The top of the curve stopped rising: something outside the winding is
+    /// setting the current, so `r` below it is not a resistance.
+    clamped: bool = false,
 };
 
 fn iv_fit(pts: []const IvPoint) IvFit {
@@ -1171,6 +1179,14 @@ fn iv_fit(pts: []const IvPoint) IvFit {
     if (n < 2) return .{ .v_top = top.v, .amps_top = top.amps };
     const denom = n * sxx - sx * sx;
     if (@abs(denom) < 1e-9) return .{ .v_top = top.v, .amps_top = top.amps };
+    // A plateau means the current stopped following the voltage, so the line
+    // through the top points describes the supply's limit or the driver's
+    // overcurrent, not the winding. Check before believing the slope.
+    var clamped = false;
+    if (pts.len >= 3 and pts[pts.len - 2].amps > 0.0) {
+        const a = pts[pts.len - 2];
+        if (top.v > a.v * 1.3 and top.amps < a.amps * 1.15) clamped = true;
+    }
     const slope = (n * sxy - sx * sy) / denom; // A/V
     const intercept = (sy - slope * sx) / n; // A at V = 0
     if (slope <= 0.0) return .{ .v_top = top.v, .amps_top = top.amps };
@@ -1179,10 +1195,18 @@ fn iv_fit(pts: []const IvPoint) IvFit {
         .r = 1.0 / slope,
         .v_top = top.v,
         .amps_top = top.amps,
+        .clamped = clamped,
     };
 }
 
 fn iv_print(name: []const u8, fit: IvFit) void {
+    if (fit.clamped) {
+        log_line("[sweep] iv {s}: the current stops rising with voltage ({d} mA at {d} mV): the supply's current limit or the driver's overcurrent is holding it. Raise the limit or lower the test voltage - this is not the winding.\r\n", .{
+            name,
+            @as(u32, @intCast(@max(milli(fit.amps_top), 0))),
+            @as(u32, @intFromFloat(fit.v_top * 1000.0 + 0.5)),
+        });
+    }
     if (fit.r <= 0.0) {
         log_line("[sweep] iv {s}: no current at any voltage\r\n", .{name});
         return;
@@ -1288,14 +1312,17 @@ fn dc_dir(volts: f32, axis: hfi.vec2, ticks: u32) f32 {
 /// "A sinks" says which half of the leg is gone, and comparing the three phases
 /// says which leg. This is the difference between a log that says 'not locked'
 /// and a log that says which FET to replace.
+/// One direction, one number.
+fn dir_one(volts: f32, deg: f32) u32 {
+    const ang = deg * std.math.pi / 180.0;
+    return @intCast(@max(milli(dc_dir(volts, .{ @cos(ang), @sin(ang) }, 600)), 0));
+}
+
 /// One sweep of the six stator directions, in phase order 000..300.
 fn dir_pass(volts: f32) [6]u32 {
     const degs = [_]f32{ 0, 60, 120, 180, 240, 300 };
     var out: [6]u32 = undefined;
-    for (degs, 0..) |d, k| {
-        const ang = d * std.math.pi / 180.0;
-        out[k] = @intCast(@max(milli(dc_dir(volts, .{ @cos(ang), @sin(ang) }, 600)), 0));
-    }
+    for (degs, 0..) |d, k| out[k] = dir_one(volts, d);
     return out;
 }
 
@@ -1310,6 +1337,23 @@ fn phase_scan() void {
     const ma = dir_pass(volts);
     for (ma, 0..) |v, k| {
         log_line("[sweep] dir {d:0>3} deg ({s}): {d} mA\r\n", .{ @as(u32, @intFromFloat(degs[k])), names[k], v });
+    }
+
+    // Half the voltage again in one direction. A winding follows Ohm, so this
+    // has to halve; if it does not, the supply's current limit or the driver's
+    // overcurrent is setting the current and all six numbers below are the
+    // limiter talking, not the bridge.
+    {
+        const half = dir_one(volts * 0.5, 0.0);
+        const full = ma[0];
+        if (full > 100 and half * 10 > full * 8) {
+            log_line("[sweep] direction 000 draws {d} mA at {d} mV and {d} mA at {d} mV: the current is limited from outside, not set by the winding. Every direction will read alike while it is.\r\n", .{
+                half,
+                @as(u32, @intFromFloat(volts * 500.0 + 0.5)),
+                full,
+                @as(u32, @intFromFloat(volts * 1000.0 + 0.5)),
+            });
+        }
     }
 
     // The same six directions again, right after the first set. A device is

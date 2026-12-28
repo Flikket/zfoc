@@ -16,6 +16,11 @@ pub fn build(b: *std.Build) !void {
     // ReleaseFast by default: the control interrupt has to fit in 25 us.
     // Use -Ddebug=true to build an unoptimised image for gdb.
     const debug = b.option(bool, "debug", "build without optimisations (gdb)") orelse false;
+    // The bench supply voltage. Every sweep voltage is commanded relative to it,
+    // so a wrong value scales every current in the log.
+    const vdc_volts = b.option(f32, "vdc", "DC bus voltage in volts (default 12)") orelse 12.0;
+    const opts = b.addOptions();
+    opts.addOption(f32, "vdc", vdc_volts);
     const optimize: std.builtin.OptimizeMode = if (debug) .Debug else .ReleaseFast;
     const tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -34,6 +39,7 @@ pub fn build(b: *std.Build) !void {
             .root_source_file = b.path("main.zig"),
             .target = target,
             .optimize = optimize,
+            .imports = &.{.{ .name = "build_options", .module = opts.createModule() }},
             // .strip = true,
         }),
         .linkage = .static,
