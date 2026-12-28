@@ -327,7 +327,16 @@ pub const Observer = struct {
         //    the normaliser removes the injection amplitude/frequency and the
         //    current sensor gain from the loop gain.
         self.mag = @abs(self.demod_d);
-        const tracked = self.mag >= cfg.min_mag;
+        // The demodulated carrier term is positive by construction - the
+        // saliency is a fraction of the mean response, so the sum never changes
+        // sign. A non-positive demod_d therefore means the reference is
+        // inverted (the sample landed on the other half of the carrier, or the
+        // demodulator has not settled), and dividing by it would flip the sign
+        // of the error. A sign-flipped error is positive feedback: the loop runs
+        // to its clamp and the angle spins, taking the injection vector with it.
+        // That is what the hardware did - dmc went 67, 66, -4, -19, -36 while
+        // err sat at 1000 and pos jumped around.
+        const tracked = self.demod_d > cfg.min_mag;
         self.err = if (tracked)
             std.math.clamp(cfg.saliency_sign * self.demod_q / self.demod_d, -1.0, 1.0)
         else
@@ -391,6 +400,20 @@ const Motor = struct {
     /// others - a phase with a bad joint reads exactly like this.
     gain_a: f32 = 1.0,
     gain_b: f32 = 1.0,
+    /// Peak white noise added to the measured currents [A]. The real board shows
+    /// 79 counts of raw ripple on a 3 A carrier, so roughly a tenth of it is
+    /// noise, switching residue and quantisation.
+    noise: f32 = 0.0,
+    rng: u32 = 0x1234_5678,
+    /// Flip the sign of the currents, which is what a demodulator whose
+    /// reference sat on the wrong half of the carrier sees.
+    invert: bool = false,
+
+    fn nextRand(self: *Motor) f32 {
+        self.rng = self.rng *% 1664525 +% 1013904223;
+        const u: f32 = @floatFromInt(self.rng >> 8);
+        return u / 8388608.0 - 1.0; // -1 .. 1
+    }
 
     fn step(self: *Motor, v_abc_in: vec3, dt: f32) void {
         const v_abc: vec3 = .{
@@ -406,12 +429,13 @@ const Motor = struct {
         self.theta = wrapTau(self.theta + self.omega * dt);
     }
 
-    fn currents(self: *const Motor) vec2 {
+    fn currents(self: *Motor) vec2 {
         const ab = inv_park(.{ self.i_d, self.i_q }, self.theta);
         // ia = i_alpha, ib = (sqrt(3)*i_beta - i_alpha)/2
-        const ia = ab[0];
-        const ib = (@sqrt(3.0) * ab[1] - ab[0]) / 2.0;
-        return .{ ia * self.gain_a + self.offset_a, ib * self.gain_b + self.offset_b };
+        const sign: f32 = if (self.invert) -1.0 else 1.0;
+        const ia = ab[0] * self.gain_a * sign + self.offset_a + self.noise * self.nextRand();
+        const ib = (@sqrt(3.0) * ab[1] - ab[0]) / 2.0 * self.gain_b * sign + self.offset_b + self.noise * self.nextRand();
+        return .{ ia, ib };
     }
 };
 
@@ -496,6 +520,35 @@ test "saliency_sign fixes a motor with Ld > Lq" {
         const s = run(&obs, &motor, 12_000, 4_000);
         try std.testing.expect(s.max_err < 0.02);
     }
+}
+
+test "measurement noise does not unlock the loop" {
+    // The board shows about 79 counts of raw ripple on a 3 A carrier; a quarter
+    // of the carrier as noise costs seven degrees of worst case error and no
+    // loss of lock, so the loop is not what was wrong with the signal.
+    for ([_]f32{ 0.05, 0.2, 0.4 }) |noise| {
+        var motor = Motor{ .theta = 1.3, .noise = noise };
+        var obs = Observer.init(.{});
+        const s = run(&obs, &motor, 12_000, 4_000);
+        try std.testing.expect(s.max_err < 0.2);
+    }
+}
+
+test "an inverted carrier reference holds the angle instead of spinning" {
+    // A demodulator whose reference sits on the wrong half of the carrier sees
+    // the currents upside down, and dividing by the negative demod_d that comes
+    // out flips the sign of the error. A sign-flipped error is positive
+    // feedback: the loop runs to its clamp, the angle spins and the injection
+    // vector spins with it. On the board dmc went 67, 66, -4, -19, -36 while err
+    // sat at 1000 and pos jumped - which is what "pos skach" and the noise the
+    // motor made were.
+    //
+    // It cannot know where the rotor is in this state, but it must not run away.
+    var motor = Motor{ .theta = 1.3, .invert = true };
+    var obs = Observer.init(.{});
+    const s = run(&obs, &motor, 12_000, 4_000);
+    try std.testing.expect(@abs(s.mean_omega) < 1.0);
+    try std.testing.expect(@abs(obs.err) < 0.1);
 }
 
 test "a knee biases the angle even when the carrier climbs over it" {
