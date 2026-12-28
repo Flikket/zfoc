@@ -201,6 +201,10 @@ const info = struct {
     /// Set when one phase conducts in neither direction. The HFI observer is
     /// then switched off instead of driving a broken bridge with a carrier.
     var phase_missing: ?u8 = null;
+    /// Set when neither sign of the saliency converges at boot: the carrier is
+    /// being injected but the demodulator cannot see where the rotor is, and a
+    /// spinning carrier is noise and heat with nothing to show for it.
+    var observer_ok: bool = true;
 };
 
 /// Derive the PWM period, the interrupt rate and the observer tuning from the
@@ -368,6 +372,20 @@ pub fn main() !void {
     }
 
     send_banner();
+
+    if (!info.observer_ok and info.phase_missing == null) {
+        set_duty(.{ 0.5, 0.5, 0.5 });
+        log_line("[boot] HFI DISABLED: the carrier is in the windings but neither sign of the saliency converges.\r\n", .{});
+        log_line("[boot] Check that the mover sits over a coil and that the winding is symmetric; the fallback is the six direction scan.\r\n", .{});
+        var quiet: u32 = 0;
+        while (true) {
+            quiet +%= 1;
+            if (quiet == 40_000_000) {
+                quiet = 0;
+                log_line("[boot] still waiting: no saliency seen, bridge parked at 50%\r\n", .{});
+            }
+        }
+    }
 
     if (info.phase_missing) |ph| {
         // Fail safe: a carrier into a bridge with one open phase drives two
@@ -890,6 +908,68 @@ fn tim1_take_cc4() bool {
 
 /// Apply `volts * cos(phase)` along `deg` in the alpha-beta plane and
 /// demodulate what comes back.
+/// Which sign of the saliency makes the loop converge is a property of the
+/// motor and of how its phases are wired, not of the algorithm: with the wrong
+/// one the error has the wrong sign, and a sign flipped error is positive
+/// feedback - the loop sits at its clamp and the angle spins. That is the shape
+/// of the last two logs, so the sign is measured here instead of assumed: run
+/// the real loop both ways and keep the one that pulls |err| down.
+const SignCal = struct { sign: f32 = 1.0, converged: bool = false };
+
+fn calibrate_saliency_sign(volts: f32, hz: f32) SignCal {
+    var score_pos: f32 = -1.0;
+    var score_neg: f32 = -1.0;
+    for ([_]f32{ 1.0, -1.0 }) |sign| {
+        var cfg = observer_config(isr_hz);
+        cfg.inject_volts = volts;
+        cfg.inject_hz = hz;
+        cfg.saliency_sign = sign;
+        var probe = hfi.Observer.init(cfg);
+
+        var sum: f32 = 0;
+        var n: u32 = 0;
+        var k: u32 = 0;
+        var misses: u32 = 0;
+        while (k < 6000) : (k += 1) {
+            if (!tim1_take_cc4()) {
+                misses += 1;
+                if (misses > 200) break;
+                continue;
+            }
+            const raw_a = adc_read_fast(adc1_base) orelse continue;
+            const raw_b = adc_read_fast(adc2_base) orelse continue;
+            const ia = adc_to_amps(raw_a, current_offset_v[0]);
+            const ib = adc_to_amps(raw_b, current_offset_v[1]);
+            const v_abc = probe.step(ia, ib);
+            set_duty(hfi.svpwm(v_abc, vdc));
+            // Score the second half only: the first 150 ms is the loop finding
+            // out whether it has any business turning at all.
+            if (k > 3000) {
+                sum += @abs(probe.err);
+                n += 1;
+            }
+        }
+        set_duty(.{ 0.5, 0.5, 0.5 });
+        if (n < 200) return .{};
+        const mean = sum / @as(f32, @floatFromInt(n));
+        if (sign > 0) score_pos = mean else score_neg = mean;
+    }
+    if (score_pos < 0 or score_neg < 0) return .{};
+    const c1: u32 = @intFromFloat(score_pos * 1000.0 + 0.5);
+    const c2: u32 = @intFromFloat(score_neg * 1000.0 + 0.5);
+    const best: f32 = if (score_pos <= score_neg) 1.0 else -1.0;
+    if (@min(score_pos, score_neg) > 0.5) {
+        log_line("[sweep] saliency sign: neither direction converges (+1 leaves err {d}.{d:0>3}, -1 leaves {d}.{d:0>3}). The carrier is there but the demodulator does not see the saliency.\r\n", .{
+            c1 / 1000, c1 % 1000, c2 / 1000, c2 % 1000,
+        });
+        return .{ .sign = best, .converged = false };
+    }
+    log_line("[sweep] saliency sign: +1 leaves err {d}.{d:0>3}, -1 leaves {d}.{d:0>3} -> using {s}1\r\n", .{
+        c1 / 1000, c1 % 1000, c2 / 1000, c2 % 1000, if (best > 0) "+" else "-",
+    });
+    return .{ .sign = best, .converged = true };
+}
+
 fn sweep_point(volts: f32, hz: f32, deg: f32, ticks: u32) SweepPoint {
     var p = SweepPoint{ .volts = volts, .hz = hz, .deg = deg };
     const centre_a: f32 = current_offset_counts[0];
@@ -1668,6 +1748,9 @@ fn adc_sweep() void {
             }
         }
         info.sweep = chosen;
+        const cal = calibrate_saliency_sign(chosen.volts, chosen.hz);
+        observer.cfg.saliency_sign = cal.sign;
+        if (!cal.converged) info.observer_ok = false;
         saliency_scan(chosen);
     } else {
         log_line("[sweep] a sine still shows nothing although DC current flows: the carrier is too small to demodulate at any of these frequencies.\r\n", .{});

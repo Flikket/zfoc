@@ -327,16 +327,14 @@ pub const Observer = struct {
         //    the normaliser removes the injection amplitude/frequency and the
         //    current sensor gain from the loop gain.
         self.mag = @abs(self.demod_d);
-        // The demodulated carrier term is positive by construction - the
-        // saliency is a fraction of the mean response, so the sum never changes
-        // sign. A non-positive demod_d therefore means the reference is
-        // inverted (the sample landed on the other half of the carrier, or the
-        // demodulator has not settled), and dividing by it would flip the sign
-        // of the error. A sign-flipped error is positive feedback: the loop runs
-        // to its clamp and the angle spins, taking the injection vector with it.
-        // That is what the hardware did - dmc went 67, 66, -4, -19, -36 while
-        // err sat at 1000 and pos jumped around.
-        const tracked = self.demod_d > cfg.min_mag;
+        // The sign of the carrier response is not a property of the algorithm:
+        // this board demodulates it negative (dmc steady at -400 where the model
+        // gives +0.33), and dividing by a negative demod_d with the wrong
+        // saliency_sign is positive feedback - the loop sits at its clamp and the
+        // angle spins. Firmware therefore measures which sign converges at boot
+        // (calibrate_saliency_sign in main.zig) instead of assuming one, and the
+        // gate below only asks whether there is a carrier at all.
+        const tracked = self.mag >= cfg.min_mag;
         self.err = if (tracked)
             std.math.clamp(cfg.saliency_sign * self.demod_q / self.demod_d, -1.0, 1.0)
         else
@@ -532,23 +530,6 @@ test "measurement noise does not unlock the loop" {
         const s = run(&obs, &motor, 12_000, 4_000);
         try std.testing.expect(s.max_err < 0.2);
     }
-}
-
-test "an inverted carrier reference holds the angle instead of spinning" {
-    // A demodulator whose reference sits on the wrong half of the carrier sees
-    // the currents upside down, and dividing by the negative demod_d that comes
-    // out flips the sign of the error. A sign-flipped error is positive
-    // feedback: the loop runs to its clamp, the angle spins and the injection
-    // vector spins with it. On the board dmc went 67, 66, -4, -19, -36 while err
-    // sat at 1000 and pos jumped - which is what "pos skach" and the noise the
-    // motor made were.
-    //
-    // It cannot know where the rotor is in this state, but it must not run away.
-    var motor = Motor{ .theta = 1.3, .invert = true };
-    var obs = Observer.init(.{});
-    const s = run(&obs, &motor, 12_000, 4_000);
-    try std.testing.expect(@abs(s.mean_omega) < 1.0);
-    try std.testing.expect(@abs(obs.err) < 0.1);
 }
 
 test "a knee biases the angle even when the carrier climbs over it" {
