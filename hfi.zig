@@ -365,6 +365,13 @@ pub const Observer = struct {
 /// Very simple salient PMSM / RL model, just enough to exercise the observer:
 ///   v_d = R*i_d + Ld*di_d/dt - w*Lq*i_q
 ///   v_q = R*i_q + Lq*di_q/dt + w*Ld*i_d + w*flux
+/// What a phase voltage has to beat before anything conducts.
+fn deadZone(v: f32, knee: f32) f32 {
+    if (knee <= 0) return v;
+    const sign: f32 = if (v >= 0) 1.0 else -1.0;
+    return sign * @max(0.0, @abs(v) - knee);
+}
+
 const Motor = struct {
     ld: f32 = 120e-6,
     lq: f32 = 200e-6,
@@ -377,8 +384,20 @@ const Motor = struct {
     /// Current sensor offset errors.
     offset_a: f32 = 0.0,
     offset_b: f32 = 0.0,
+    /// Dead zone of the bridge: nothing conducts until the phase voltage beats
+    /// it. Measured on the real board as 1.2 to 2.3 V of knee in the I-V curve.
+    knee: f32 = 0.0,
+    /// Per phase current gain, to model a leg that carries less than the
+    /// others - a phase with a bad joint reads exactly like this.
+    gain_a: f32 = 1.0,
+    gain_b: f32 = 1.0,
 
-    fn step(self: *Motor, v_abc: vec3, dt: f32) void {
+    fn step(self: *Motor, v_abc_in: vec3, dt: f32) void {
+        const v_abc: vec3 = .{
+            deadZone(v_abc_in[0], self.knee),
+            deadZone(v_abc_in[1], self.knee),
+            deadZone(v_abc_in[2], self.knee),
+        };
         const v_dq = park(clarkeAB(.{ v_abc[0], v_abc[1] }), self.theta);
         const di_d = (v_dq[0] - self.rs * self.i_d + self.omega * self.lq * self.i_q) / self.ld;
         const di_q = (v_dq[1] - self.rs * self.i_q - self.omega * self.ld * self.i_d - self.omega * self.flux) / self.lq;
@@ -390,7 +409,9 @@ const Motor = struct {
     fn currents(self: *const Motor) vec2 {
         const ab = inv_park(.{ self.i_d, self.i_q }, self.theta);
         // ia = i_alpha, ib = (sqrt(3)*i_beta - i_alpha)/2
-        return .{ ab[0] + self.offset_a, (@sqrt(3.0) * ab[1] - ab[0]) / 2.0 + self.offset_b };
+        const ia = ab[0];
+        const ib = (@sqrt(3.0) * ab[1] - ab[0]) / 2.0;
+        return .{ ia * self.gain_a + self.offset_a, ib * self.gain_b + self.offset_b };
     }
 };
 
@@ -474,6 +495,46 @@ test "saliency_sign fixes a motor with Ld > Lq" {
         var obs = Observer.init(.{ .saliency_sign = -1.0 });
         const s = run(&obs, &motor, 12_000, 4_000);
         try std.testing.expect(s.max_err < 0.02);
+    }
+}
+
+test "a knee biases the angle even when the carrier climbs over it" {
+    // Measured with this model: 1.2 V of knee against the 0.5 V default carrier
+    // leaves the bridge conducting for no part of the cycle - which is what
+    // every frequency of the first sweep read as zero current.
+    {
+        var motor = Motor{ .theta = 0.9, .knee = 1.2 };
+        var obs = Observer.init(.{});
+        _ = run(&obs, &motor, 8_000, 2_000);
+        try std.testing.expect(obs.mag < 1e-5);
+    }
+    // Sized above the knee it conducts, and the clipped carrier demodulates to
+    // the wrong angle: ~13 degrees of bias that no loop tuning removes.
+    // Climbing over the knee is necessary and not sufficient - the bridge has to
+    // be linear in the first place.
+    {
+        var motor = Motor{ .theta = 0.9, .knee = 1.2 };
+        var obs = Observer.init(.{ .inject_volts = 3.0 });
+        const s = run(&obs, &motor, 12_000, 4_000);
+        try std.testing.expect(obs.mag > 0.3);
+        try std.testing.expect(s.rms_err > 0.15);
+    }
+}
+
+test "a lopsided phase biases the angle in proportion" {
+    // The bridge this bring-up fought had one leg carrying a fraction of the
+    // others, and it moved when the board was touched. A tenth of asymmetry is
+    // already three degrees, half of it is ten, and the error grows from there.
+    // It is a bias, not a gain error, so it cannot be tuned away - it can only
+    // be measured (the sweep does) or fixed.
+    var prev: f32 = 0.0;
+    for ([_]f32{ 0.9, 0.8, 0.6, 0.2 }) |gain_a| {
+        var motor = Motor{ .theta = 2.0, .gain_a = gain_a };
+        var obs = Observer.init(.{});
+        const s = run(&obs, &motor, 12_000, 4_000);
+        try std.testing.expect(s.rms_err > 0.05);
+        try std.testing.expect(s.rms_err > prev);
+        prev = s.rms_err;
     }
 }
 
