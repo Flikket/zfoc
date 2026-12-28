@@ -769,7 +769,9 @@ fn adc_read_timeout(adc_base: usize, iterations: u32) ?u16 {
 /// during bring-up the text has to appear even if the USART status flags are
 /// unusable. ~117 us per character at 115200.
 fn log_line(comptime fmt: []const u8, args: anytype) void {
-    var buf: [220]u8 = undefined;
+    // Long enough for the verdicts: a truncated diagnosis is worse than none,
+    // and "[line too long]" has already cost one round trip.
+    var buf: [320]u8 = undefined;
     if (std.fmt.bufPrint(&buf, fmt, args)) |text| {
         uart.blast(uart.USART2, text, uart_baud);
     } else |_| {
@@ -1231,6 +1233,26 @@ fn iv_scan() IvFit {
     const fb = iv_fit(pb[0..n]);
     iv_print("alpha", fa);
     iv_print("beta", fb);
+
+    // Alpha drives A against (B,C), beta drives B against C, and for a symmetric
+    // winding the two slopes are the same number. A gap between them is extra
+    // resistance in the phase alpha leans on - and it is stated in ohms, because
+    // that is the difference between a cold joint and a damaged FET.
+    if (fa.r > 0 and fb.r > 0) {
+        const diff = if (fa.r > fb.r) fa.r - fb.r else fb.r - fa.r;
+        const lo_r = @min(fa.r, fb.r);
+        if (diff * 5.0 > lo_r) {
+            const extra10: u32 = @intFromFloat(diff * 10.0 + 0.5);
+            const low10: u32 = @intFromFloat(lo_r * 10.0 + 0.5);
+            log_line("[sweep] phase {s} carries {d}.{d} Ohm more than the other two ({d}.{d} vs {d}.{d} Ohm): a connection or a damaged FET, not tuning.\r\n", .{
+                if (fa.r > fb.r) "A" else "B or C",
+                extra10 / 10, extra10 % 10,
+                @as(u32, @intFromFloat(@max(fa.r, fb.r) * 10.0 + 0.5)) / 10,
+                @as(u32, @intFromFloat(@max(fa.r, fb.r) * 10.0 + 0.5)) % 10,
+                low10 / 10,             low10 % 10,
+            });
+        }
+    }
     if (@max(fa.vth, fb.vth) > 0.3) {
         log_line("[sweep] I(V) does not start at zero: something in the path needs a volt before it conducts. The sine below is sized to clear it.\r\n", .{});
     }
@@ -1308,20 +1330,16 @@ fn phase_scan() void {
         const pr = pairs[worst];
         const src = ma[pr[0]];
         const snk = ma[pr[1]];
-        if (src * 10 < best_sum and snk * 10 < best_sum) {
+        const nm = phase_names[worst];
+        if (src < 20 and snk < 20) {
             info.phase_missing = @intCast(worst);
-            pad_scan();
-            log_line("[sweep] PHASE {s} IS NOT IN THE CIRCUIT: it sources {d} mA and sinks {d} mA where the others carry {d} mA. Check the winding, its lead and the board terminal - a gate drive fault cannot kill both halves and leave sr1 clean.\r\n", .{
-                phase_names[worst], src, snk, best_sum / 2,
-            });
-        } else if (src < snk) {
-            log_line("[sweep] phase {s}: upper device never turns on ({d} mA sourcing vs {d} mA sinking). Check that FET, its gate resistor and the DRV output.\r\n", .{
-                phase_names[worst], src, snk,
-            });
+            log_line("[sweep] PHASE {s} IS NOT IN THE CIRCUIT: {d}/{d} mA both ways, {d} mA is normal.\r\n", .{ nm, src, snk, best_sum / 2 });
+        } else if (src * 3 < snk) {
+            log_line("[sweep] phase {s}: upper device barely conducts ({d} mA sourcing vs {d} sinking). Check that FET, its gate resistor, the DRV output.\r\n", .{ nm, src, snk });
+        } else if (snk * 3 < src) {
+            log_line("[sweep] phase {s}: lower device barely conducts ({d} mA sinking vs {d} sourcing). Check that FET, its gate resistor, the DRV output.\r\n", .{ nm, snk, src });
         } else {
-            log_line("[sweep] phase {s}: lower device never turns on ({d} mA sinking vs {d} mA sourcing). Check that FET, its gate resistor and the DRV output.\r\n", .{
-                phase_names[worst], snk, src,
-            });
+            log_line("[sweep] phase {s} conducts both ways but weakly: {d}/{d} mA where {d} mA is normal. Series resistance or a half dead FET - see the ohm line above.\r\n", .{ nm, src, snk, best_sum / 2 });
         }
     } else {
         log_line("[sweep] all six directions carry comparable current: both halves of every leg are switching\r\n", .{});
