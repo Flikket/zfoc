@@ -139,6 +139,7 @@ const telemetry = struct {
     /// If these are large while hf (the observer's own demodulator) is small,
     /// the measured current is fine and the fault is in the observer chain,
     /// not in the ADC.
+    var overruns: u32 = 0;
     var demod_c: i32 = 0;
     var demod_s: i32 = 0;
     /// ADC conversions that timed out since reset.
@@ -157,6 +158,11 @@ const isr_diag = struct {
     var nfault: u32 = 1;
     var adc_misses: u32 = 0;
     // synchronous demodulator on the raw counts
+    /// Times the handler was still running when the next period's flag arrived.
+    /// A control loop that does not fit in its period loses samples, and a lost
+    /// sample in HFI is a phase jump in the demodulator - which looks exactly
+    /// like a motor that suddenly has no saliency.
+    var overruns: u32 = 0;
     var acc_c: f32 = 0.0;
     var acc_s: f32 = 0.0;
     var acc_n: u32 = 0;
@@ -205,6 +211,10 @@ const info = struct {
     /// being injected but the demodulator cannot see where the rotor is, and a
     /// spinning carrier is noise and heat with nothing to show for it.
     var observer_ok: bool = true;
+    /// Saliency sign measured by the boot calibration. It has to outlive the
+    /// sweep: main() builds the real observer afterwards from a fresh config,
+    /// and taking the default there threw the measurement away.
+    var saliency_sign: f32 = 1.0;
 };
 
 /// Derive the PWM period, the interrupt rate and the observer tuning from the
@@ -368,6 +378,7 @@ pub fn main() !void {
         // Both the observer and the sweep express the excitation as the
         // amplitude of the alpha-beta voltage vector, so this is a direct copy.
         cfg.inject_volts = p.volts;
+        cfg.saliency_sign = info.saliency_sign;
         observer = hfi.Observer.init(cfg);
     }
 
@@ -500,13 +511,14 @@ pub fn main() !void {
         const ccr_pp = @atomicLoad(u32, &telemetry.ccr_pp, .monotonic);
         const nfault = @atomicLoad(u32, &telemetry.nfault, .monotonic);
         const misses = @atomicLoad(u32, &telemetry.adc_misses, .monotonic);
+        const ov = @atomicLoad(u32, &telemetry.overruns, .monotonic);
 
         const rpp = @atomicLoad(u32, &telemetry.raw_pp, .monotonic);
         const dmc = @atomicLoad(i32, &telemetry.demod_c, .monotonic);
         const dms = @atomicLoad(i32, &telemetry.demod_s, .monotonic);
 
-        log_line("pos: {d}.{d} err: {d} hf: {d} dmc: {d} dms: {d} rpp: {d} ia: {d} iapp: {d} ib: {d} ibpp: {d} ra: {d} rb: {d} ccr: {d} cpp: {d} nf: {d} miss: {d}\r\n", .{
-            deg10 / 10, deg10 % 10, err, hf_ma, dmc, dms, rpp, ia_ma, ia_pp, ib_ma, ib_pp, raw_a, raw_b, ccr, ccr_pp, nfault, misses,
+        log_line("pos: {d}.{d} err: {d} hf: {d} dmc: {d} dms: {d} rpp: {d} ia: {d} iapp: {d} ib: {d} ibpp: {d} ra: {d} rb: {d} ccr: {d} cpp: {d} nf: {d} miss: {d} ov: {d}\r\n", .{
+            deg10 / 10, deg10 % 10, err, hf_ma, dmc, dms, rpp, ia_ma, ia_pp, ib_ma, ib_pp, raw_a, raw_b, ccr, ccr_pp, nfault, misses, ov,
         });
     }
 }
@@ -559,6 +571,8 @@ pub fn tim1cc_handler() void {
     isr_diag.raw_min = @min(isr_diag.raw_min, raw_a);
     isr_diag.raw_max = @max(isr_diag.raw_max, raw_a);
 
+    if (cm.TIM1.SR.CC4IF == 1) isr_diag.overruns +%= 1;
+
     if (isr_ticks % telemetry_div == 0) publish_telemetry();
 }
 
@@ -585,6 +599,7 @@ fn publish_telemetry() void {
     @atomicStore(u32, &telemetry.raw_pp, isr_diag.raw_max -| isr_diag.raw_min, .monotonic);
     if (isr_diag.acc_n >= 32) {
         const k = 2.0 / @as(f32, @floatFromInt(isr_diag.acc_n));
+        @atomicStore(u32, &telemetry.overruns, isr_diag.overruns, .monotonic);
         @atomicStore(i32, &telemetry.demod_c, milli(count_to_amps(k * isr_diag.acc_c)), .monotonic);
         @atomicStore(i32, &telemetry.demod_s, milli(count_to_amps(k * isr_diag.acc_s)), .monotonic);
     } else {
@@ -1749,6 +1764,7 @@ fn adc_sweep() void {
         }
         info.sweep = chosen;
         const cal = calibrate_saliency_sign(chosen.volts, chosen.hz);
+        info.saliency_sign = cal.sign;
         observer.cfg.saliency_sign = cal.sign;
         if (!cal.converged) info.observer_ok = false;
         saliency_scan(chosen);
