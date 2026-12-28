@@ -150,6 +150,7 @@ const telemetry = struct {
     /// mean |err| over it. A stroke map needs nothing else: move the carriage by
     /// hand and read the two numbers against time.
     var lock_permille: u32 = 0;
+    var map_mag_ma: u32 = 0;
     var map_err_milli: i32 = 0;
     var map_seq: u32 = 0;
     var demod_c: i32 = 0;
@@ -178,6 +179,11 @@ const isr_diag = struct {
     var map_n: u32 = 0;
     var map_lock: u32 = 0;
     var map_err: f32 = 0.0;
+    /// Mean carrier amplitude over the map window. This is the strength of the
+    /// saliency response, and it is what varies along the stroke - printing the
+    /// mean instead of one sample makes it usable as a strength-against-position
+    /// curve when the carriage is moved by hand.
+    var map_mag: f32 = 0.0;
     var map_seq: u32 = 0;
     var acc_c: f32 = 0.0;
     var acc_s: f32 = 0.0;
@@ -533,8 +539,8 @@ pub fn main() !void {
             const lp = @atomicLoad(u32, &telemetry.lock_permille, .monotonic);
             const me = @atomicLoad(i32, &telemetry.map_err_milli, .monotonic);
             const at2 = @atomicLoad(u32, &telemetry.angle_deg10, .monotonic) % 3600;
-            const car = @atomicLoad(u32, &telemetry.hf_ma, .monotonic);
-            log_line("[map] locked {d}.{d}% of 250 ms, mean err {d}, pos {d}.{d}, carrier {d} mA\r\n", .{
+            const car = @atomicLoad(u32, &telemetry.map_mag_ma, .monotonic);
+            log_line("[map] locked {d}.{d}% of 250 ms, mean err {d}, pos {d}.{d}, strength {d} mA\r\n", .{
                 lp / 10, lp % 10, me, at2 / 10, at2 % 10, car,
             });
             if (lp >= 100) {
@@ -617,16 +623,19 @@ pub fn tim1cc_handler() void {
     isr_diag.map_n += 1;
     const abs_err = @abs(observer.err);
     isr_diag.map_err += abs_err;
+    isr_diag.map_mag += observer.mag;
     if (abs_err <= 0.2) isr_diag.map_lock += 1;
     if (isr_diag.map_n >= map_window) {
         const n: u32 = isr_diag.map_n;
         @atomicStore(u32, &telemetry.lock_permille, isr_diag.map_lock * 1000 / n, .monotonic);
         @atomicStore(i32, &telemetry.map_err_milli, @intFromFloat(isr_diag.map_err / @as(f32, @floatFromInt(n)) * 1000.0), .monotonic);
+        @atomicStore(u32, &telemetry.map_mag_ma, @intFromFloat(@max(isr_diag.map_mag, 0.0) / @as(f32, @floatFromInt(n)) * 1000.0 + 0.5), .monotonic);
         isr_diag.map_seq +%= 1;
         @atomicStore(u32, &telemetry.map_seq, isr_diag.map_seq, .monotonic);
         isr_diag.map_n = 0;
         isr_diag.map_lock = 0;
         isr_diag.map_err = 0.0;
+        isr_diag.map_mag = 0.0;
     }
 
     if (cm.TIM1.SR.CC4IF == 1) isr_diag.overruns +%= 1;
