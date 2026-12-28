@@ -1310,6 +1310,7 @@ fn phase_scan() void {
         const snk = ma[pr[1]];
         if (src * 10 < best_sum and snk * 10 < best_sum) {
             info.phase_missing = @intCast(worst);
+            pad_scan();
             log_line("[sweep] PHASE {s} IS NOT IN THE CIRCUIT: it sources {d} mA and sinks {d} mA where the others carry {d} mA. Check the winding, its lead and the board terminal - a gate drive fault cannot kill both halves and leave sr1 clean.\r\n", .{
                 phase_names[worst], src, snk, best_sum / 2,
             });
@@ -1333,6 +1334,54 @@ fn phase_scan() void {
         ma[2],  ma[5],
         ma[4],  ma[1],
     });
+}
+
+/// Count how often a pad changes level. Reading IDR of a pin that a timer
+/// channel drives gives the level that is actually on the pad, so this
+/// separates "the pin was never configured to output" from "the pin outputs and
+/// something after it is broken" - the one question about the missing phase
+/// that firmware can still answer.
+fn pad_edges(gpio_idr: usize, bit: u5, loops: u32) u32 {
+    const mask = @as(u32, 1) << bit;
+    var edges: u32 = 0;
+    var prev = mem_ld(gpio_idr) & mask;
+    var i: u32 = 0;
+    while (i < loops) : (i += 1) {
+        const now = mem_ld(gpio_idr) & mask;
+        if (now != prev) edges += 1;
+        prev = now;
+    }
+    return edges;
+}
+
+/// Six pads, one asymmetric duty so every channel is switching, and the same
+/// measurement on all of them. If A's pads are silent while B's and C's are not,
+/// the fault is mine; if all six are alive, the fault is past the pin.
+fn pad_scan() void {
+    const gpioa_idr: usize = 0x40020010;
+    const gpiob_idr: usize = 0x40020410;
+    set_duty(.{ 0.70, 0.30, 0.50 });
+    clocks.delay_us(200);
+
+    const a_hi = pad_edges(gpioa_idr, 8, 3_000_000);
+    const a_lo = pad_edges(gpiob_idr, 13, 3_000_000);
+    const b_hi = pad_edges(gpioa_idr, 9, 3_000_000);
+    const b_lo = pad_edges(gpiob_idr, 14, 3_000_000);
+    const c_hi = pad_edges(gpioa_idr, 10, 3_000_000);
+    const c_lo = pad_edges(gpiob_idr, 15, 3_000_000);
+    set_duty(.{ 0.5, 0.5, 0.5 });
+
+    log_line("[sweep] pads: A {d}/{d}  B {d}/{d}  C {d}/{d} edges (high/low, PA8 PB13, PA9 PB14, PA10 PB15)\r\n", .{
+        a_hi, a_lo, b_hi, b_lo, c_hi, c_lo,
+    });
+    const others = @max(@max(b_hi, b_lo), @max(c_hi, c_lo));
+    if (others < 100) {
+        log_line("[sweep] no pad is switching although the timer is configured to: nothing is being driven at all\r\n", .{});
+    } else if (@max(a_hi, a_lo) < others / 10) {
+        log_line("[sweep] A's pads are silent while B's and C's switch: the fault is in the firmware pin setup, not the board.\r\n", .{});
+    } else {
+        log_line("[sweep] all six pads switch, A included: the PWM leaves the MCU, so the break is after it - trace, gate resistor, DRV output or FET.\r\n", .{});
+    }
 }
 
 fn probe_dc_cal_pin(volts: f32) void {
