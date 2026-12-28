@@ -87,7 +87,13 @@ fn observer_config(sample_hz: f32) hfi.Config {
 const uart_baud: u32 = 115200;
 
 /// UART frame rate = isr_hz / telemetry_div (400 -> 50 Hz at 20 kHz).
-var telemetry_div: u32 = 400;
+var telemetry_div: u32 = 1000;
+/// Samples per stroke map line: a quarter of a second at 20 kHz.
+const map_window: u32 = 5000;
+/// Last map sequence number that was printed, so each window prints once.
+var map_last_seq: u32 = 0xFFFF_FFFF;
+/// Consecutive quarter second windows in which nothing at all locked.
+var no_lock_windows: u32 = 0;
 
 /// Repeat the boot banner every N telemetry frames (50 Hz * 12 s).
 const banner_period: u32 = 600;
@@ -140,6 +146,12 @@ const telemetry = struct {
     /// the measured current is fine and the fault is in the observer chain,
     /// not in the ADC.
     var overruns: u32 = 0;
+    /// Share of the last window the PLL spent inside its lock window, and the
+    /// mean |err| over it. A stroke map needs nothing else: move the carriage by
+    /// hand and read the two numbers against time.
+    var lock_permille: u32 = 0;
+    var map_err_milli: i32 = 0;
+    var map_seq: u32 = 0;
     var demod_c: i32 = 0;
     var demod_s: i32 = 0;
     /// ADC conversions that timed out since reset.
@@ -163,6 +175,10 @@ const isr_diag = struct {
     /// sample in HFI is a phase jump in the demodulator - which looks exactly
     /// like a motor that suddenly has no saliency.
     var overruns: u32 = 0;
+    var map_n: u32 = 0;
+    var map_lock: u32 = 0;
+    var map_err: f32 = 0.0;
+    var map_seq: u32 = 0;
     var acc_c: f32 = 0.0;
     var acc_s: f32 = 0.0;
     var acc_n: u32 = 0;
@@ -229,7 +245,7 @@ fn setup_timing() void {
     pwm_arr = @intFromFloat(arr_f + 0.5);
 
     isr_hz = timer_hz / (2.0 * @as(f32, @floatFromInt(pwm_arr + 1)));
-    telemetry_div = @intFromFloat(isr_hz / 50.0 + 0.5);
+    telemetry_div = @intFromFloat(isr_hz / 20.0 + 0.5);
     if (telemetry_div == 0) telemetry_div = 1;
 
     observer = hfi.Observer.init(observer_config(isr_hz));
@@ -385,17 +401,13 @@ pub fn main() !void {
     send_banner();
 
     if (!info.observer_ok and info.phase_missing == null) {
-        set_duty(.{ 0.5, 0.5, 0.5 });
-        log_line("[boot] HFI DISABLED: the carrier is in the windings but neither sign of the saliency converges.\r\n", .{});
-        log_line("[boot] Check that the mover sits over a coil and that the winding is symmetric; the fallback is the six direction scan.\r\n", .{});
-        var quiet: u32 = 0;
-        while (true) {
-            quiet +%= 1;
-            if (quiet == 40_000_000) {
-                quiet = 0;
-                log_line("[boot] still waiting: no saliency seen, bridge parked at 50%\r\n", .{});
-            }
-        }
+        // Neither sign converged at boot, but that is measured at one position
+        // of the carriage and this motor's saliency is strongly position
+        // dependent. Run anyway to map the stroke, and park the bridge if half a
+        // minute passes without a single locked window anywhere.
+        log_line("[boot] no lock at boot: running the carrier anyway to map the stroke.\r\n", .{});
+        log_line("[boot] Move the carriage slowly through its whole travel and watch the [map] lines.\r\n", .{});
+        log_line("[boot] If no window locks in 30 s the bridge will be parked.\r\n", .{});
     }
 
     if (info.phase_missing) |ph| {
@@ -513,6 +525,37 @@ pub fn main() !void {
         const misses = @atomicLoad(u32, &telemetry.adc_misses, .monotonic);
         const ov = @atomicLoad(u32, &telemetry.overruns, .monotonic);
 
+        // Stroke map: one line per quarter second, independent of the frames.
+        // Move the carriage slowly and the lock column is the answer.
+        const seq = @atomicLoad(u32, &telemetry.map_seq, .monotonic);
+        if (seq != map_last_seq) {
+            map_last_seq = seq;
+            const lp = @atomicLoad(u32, &telemetry.lock_permille, .monotonic);
+            const me = @atomicLoad(i32, &telemetry.map_err_milli, .monotonic);
+            const at2 = @atomicLoad(u32, &telemetry.angle_deg10, .monotonic) % 3600;
+            const car = @atomicLoad(u32, &telemetry.hf_ma, .monotonic);
+            log_line("[map] locked {d}.{d}% of 250 ms, mean err {d}, pos {d}.{d}, carrier {d} mA\r\n", .{
+                lp / 10, lp % 10, me, at2 / 10, at2 % 10, car,
+            });
+            if (lp >= 100) {
+                no_lock_windows = 0;
+            } else {
+                no_lock_windows += 1;
+                if (no_lock_windows > 120) {
+                    set_duty(.{ 0.5, 0.5, 0.5 });
+                    log_line("[boot] HFI DISABLED: 30 s of carrier without a single locked window. Bridge parked at 50%.\r\n", .{});
+                    var quiet: u32 = 0;
+                    while (true) {
+                        quiet +%= 1;
+                        if (quiet == 40_000_000) {
+                            quiet = 0;
+                            log_line("[boot] still waiting: no lock anywhere on the stroke, bridge parked at 50%\r\n", .{});
+                        }
+                    }
+                }
+            }
+        }
+
         const rpp = @atomicLoad(u32, &telemetry.raw_pp, .monotonic);
         const dmc = @atomicLoad(i32, &telemetry.demod_c, .monotonic);
         const dms = @atomicLoad(i32, &telemetry.demod_s, .monotonic);
@@ -570,6 +613,21 @@ pub fn tim1cc_handler() void {
     isr_diag.acc_n += 1;
     isr_diag.raw_min = @min(isr_diag.raw_min, raw_a);
     isr_diag.raw_max = @max(isr_diag.raw_max, raw_a);
+
+    isr_diag.map_n += 1;
+    const abs_err = @abs(observer.err);
+    isr_diag.map_err += abs_err;
+    if (abs_err <= 0.2) isr_diag.map_lock += 1;
+    if (isr_diag.map_n >= map_window) {
+        const n: u32 = isr_diag.map_n;
+        @atomicStore(u32, &telemetry.lock_permille, isr_diag.map_lock * 1000 / n, .monotonic);
+        @atomicStore(i32, &telemetry.map_err_milli, @intFromFloat(isr_diag.map_err / @as(f32, @floatFromInt(n)) * 1000.0), .monotonic);
+        isr_diag.map_seq +%= 1;
+        @atomicStore(u32, &telemetry.map_seq, isr_diag.map_seq, .monotonic);
+        isr_diag.map_n = 0;
+        isr_diag.map_lock = 0;
+        isr_diag.map_err = 0.0;
+    }
 
     if (cm.TIM1.SR.CC4IF == 1) isr_diag.overruns +%= 1;
 
