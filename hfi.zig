@@ -335,8 +335,15 @@ pub const Observer = struct {
         // (calibrate_saliency_sign in main.zig) instead of assuming one, and the
         // gate below only asks whether there is a carrier at all.
         const tracked = self.mag >= cfg.min_mag;
+        // The error is the angle of (demod_d, demod_q), not their ratio. Near
+        // lock the two agree to first order, so the loop gain is unchanged - but
+        // the ratio has a denominator that crosses zero whenever the saliency is
+        // a large fraction of the mean response, and this motor measures 60%.
+        // There the ratio explodes, flips sign and saturates, which is a lock
+        // that comes and goes; atan2 is bounded and well defined everywhere.
+        const scale = 2.0 / std.math.pi; // +-1 for +-45 deg of 2*theta error
         self.err = if (tracked)
-            std.math.clamp(cfg.saliency_sign * self.demod_q / self.demod_d, -1.0, 1.0)
+            std.math.clamp(cfg.saliency_sign * std.math.atan2(self.demod_q, self.demod_d) * scale, -1.0, 1.0)
         else
             0.0;
 
@@ -518,6 +525,18 @@ test "saliency_sign fixes a motor with Ld > Lq" {
         const s = run(&obs, &motor, 12_000, 4_000);
         try std.testing.expect(s.max_err < 0.02);
     }
+}
+
+test "a strongly salient motor locks, although its ratio has a zero" {
+    // 60% saliency measured on the bench motor: the carrier term swings through
+    // zero over an electrical revolution, so demod_q/demod_d has a pole and the
+    // old normaliser saturated there. atan2 keeps the error bounded and the loop
+    // keeps its head.
+    var motor = Motor{ .ld = 60e-6, .lq = 200e-6, .theta = 0.7 };
+    var obs = Observer.init(.{});
+    const s = run(&obs, &motor, 12_000, 4_000);
+    try std.testing.expect(obs.mag > 1e-3);
+    try std.testing.expect(s.max_err < 0.1);
 }
 
 test "measurement noise does not unlock the loop" {

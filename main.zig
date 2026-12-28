@@ -1673,7 +1673,14 @@ fn adc_sweep() void {
     // frequency used to read zero, and no amount of averaging fixes it.
     const v_hi: f32 = @min(11.0, fit.vth + 2.0 * fit.r);
     const v_lo = fit.vth + (v_hi - fit.vth) / 4.0;
-    const freqs = [_]f32{ 100.0, 250.0, 500.0 };
+    // HFI lives on the inductive quadrature: the demodulator separates the
+    // carrier from the resistive part of the response by its 90 degree lag, so
+    // what matters is X_L = w*L against R. This motor measures R 1.0 ohm and
+    // X_L 1.2 ohm at 500 Hz - the two are comparable, the quadrature signal is
+    // small and the lock comes and goes. The same winding at 1500 Hz has
+    // X_L 3.7 ohm, four times R, and draws a third of the current for the same
+    // voltage. So the sweep climbs in frequency instead of sitting at 500.
+    const freqs = [_]f32{ 500.0, 1000.0, 1500.0 };
     const volts = [_]f32{ v_lo, fit.vth + (v_hi - fit.vth) / 2.0, v_hi };
     log_line("[sweep] sine from {d} to {d} mV (vector), above the {d} mV knee\r\n", .{
         @as(u32, @intFromFloat(v_lo * 1000.0 + 0.5)),
@@ -1708,6 +1715,20 @@ fn adc_sweep() void {
             milli(p.amps()),
             p.pp_a,
         });
+        {
+            const xl = hfi.tau * p.hz * p.inductance();
+            const r = p.resistance();
+            const ratio10: u32 = @intFromFloat(@max(xl, 0.0) / @max(r, 1e-3) * 10.0 + 0.5);
+            if (ratio10 < 20) {
+                log_line("[sweep] at {d} Hz the winding is {d}.{d} times more inductive than resistive: the demodulator needs several times more, expect a loose lock\r\n", .{
+                    @as(u32, @intFromFloat(p.hz)), ratio10 / 10, ratio10 % 10,
+                });
+            } else {
+                log_line("[sweep] at {d} Hz X_L is {d}.{d} times R: inductive enough for the demodulator\r\n", .{
+                    @as(u32, @intFromFloat(p.hz)), ratio10 / 10, ratio10 % 10,
+                });
+            }
+        }
         const carrier_ma = milli(p.amps());
         if (carrier_ma > 700) {
             log_line("[sweep] WARNING: {d} mA of continuous carrier is a lot of heat in this winding; it is sized to clear the knee, not to run for hours\r\n", .{carrier_ma});
