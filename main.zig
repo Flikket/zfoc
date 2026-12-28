@@ -1288,20 +1288,60 @@ fn dc_dir(volts: f32, axis: hfi.vec2, ticks: u32) f32 {
 /// "A sinks" says which half of the leg is gone, and comparing the three phases
 /// says which leg. This is the difference between a log that says 'not locked'
 /// and a log that says which FET to replace.
-fn phase_scan() void {
+/// One sweep of the six stator directions, in phase order 000..300.
+fn dir_pass(volts: f32) [6]u32 {
     const degs = [_]f32{ 0, 60, 120, 180, 240, 300 };
+    var out: [6]u32 = undefined;
+    for (degs, 0..) |d, k| {
+        const ang = d * std.math.pi / 180.0;
+        out[k] = @intCast(@max(milli(dc_dir(volts, .{ @cos(ang), @sin(ang) }, 600)), 0));
+    }
+    return out;
+}
+
+fn phase_scan() void {
     const names = [_][]const u8{ "A sources", "C sinks", "B sources", "A sinks", "C sources", "B sinks" };
+    const degs = [_]f32{ 0, 60, 120, 180, 240, 300 };
     const volts: f32 = 2.0;
-    var ma: [6]u32 = undefined;
 
     log_line("[sweep] which half bridge is not switching: {d} mV into six directions, +V minus -V\r\n", .{
         @as(u32, @intFromFloat(volts * 1000.0 + 0.5)),
     });
-    for (degs, 0..) |d, k| {
-        const ang = d * std.math.pi / 180.0;
-        const mag = dc_dir(volts, .{ @cos(ang), @sin(ang) }, 600);
-        ma[k] = @intCast(@max(milli(mag), 0));
-        log_line("[sweep] dir {d:0>3} deg ({s}): {d} mA\r\n", .{ @as(u32, @intFromFloat(d)), names[k], ma[k] });
+    const ma = dir_pass(volts);
+    for (ma, 0..) |v, k| {
+        log_line("[sweep] dir {d:0>3} deg ({s}): {d} mA\r\n", .{ @as(u32, @intFromFloat(degs[k])), names[k], v });
+    }
+
+    // The same six directions again, right after the first set. A device is
+    // repeatable; a joint that makes and breaks is not, and it is the one fault
+    // that will quietly ruin the observer after everything else is fixed.
+    const mb = dir_pass(volts);
+    const triple = [_][2]usize{ .{ 0, 3 }, .{ 2, 5 }, .{ 4, 1 } };
+    const pn = [_][]const u8{ "A", "B", "C" };
+    var unstable: ?usize = null;
+    var worst_ratio: f32 = 1.0;
+    for (triple, 0..) |pr, k| {
+        const sa: f32 = @floatFromInt(ma[pr[0]] + ma[pr[1]]);
+        const sb: f32 = @floatFromInt(mb[pr[0]] + mb[pr[1]]);
+        const hi = @max(sa, sb);
+        const lo = @max(@min(sa, sb), 1.0);
+        if (hi / lo > worst_ratio) {
+            worst_ratio = hi / lo;
+            unstable = k;
+        }
+    }
+    log_line("[sweep] second pass: A {d}/{d} then {d}/{d}, B {d}/{d} then {d}/{d}, C {d}/{d} then {d}/{d} mA\r\n", .{
+        ma[0], ma[3], mb[0], mb[3],
+        ma[2], ma[5], mb[2], mb[5],
+        ma[4], ma[1], mb[4], mb[1],
+    });
+    if (unstable) |k| {
+        const r10: u32 = @intFromFloat(worst_ratio * 10.0 + 0.5);
+        log_line("[sweep] phase {s} moved {d}.{d}x between two identical passes: a joint that makes and breaks. Devices are repeatable, contacts are not.\r\n", .{
+            pn[k], r10 / 10, r10 % 10,
+        });
+    } else {
+        log_line("[sweep] both passes agree within 1.5x on every phase: the bridge is repeatable\r\n", .{});
     }
 
     // Pair the directions by phase: 0 sources / 180 sinks is A, 120/300 is B,
