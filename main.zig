@@ -1555,15 +1555,46 @@ fn adc_sweep() void {
         // sweep has to climb high to clear the knee, but once the injection is
         // running the amplitude can usually come back down a long way.
         const trimmed = refine_injection(p);
+        var chosen = p;
         if (trimmed.volts < p.volts) {
             log_line("[sweep] carrier backed off to {d} mV (pp {d} counts, was {d} mV)\r\n", .{
                 @as(u32, @intFromFloat(trimmed.volts * 1000.0 + 0.5)),
                 trimmed.pp_a,
                 @as(u32, @intFromFloat(p.volts * 1000.0 + 0.5)),
             });
-            info.sweep = trimmed;
+            chosen = trimmed;
         }
-        saliency_scan(p);
+
+        // A carrier that draws as much as the thirty millisecond direction test
+        // is a carrier that draws that much for as long as the motor is on. The
+        // sweep has to climb to clear the knee, but the injection does not: cap
+        // it and accept the smaller ripple, because a bridge costs more than an
+        // evening and we have already lost one to this.
+        const cap_ma: u32 = 700;
+        const cur_ma = milli(chosen.amps());
+        if (cur_ma > cap_ma) {
+            const scale = @as(f32, @floatFromInt(cap_ma)) / @as(f32, @floatFromInt(@max(cur_ma, 1)));
+            const v2 = chosen.volts * scale * 1.15;
+            const q = sweep_point(v2, chosen.hz, 0.0, sweep_ticks);
+            sweep_log(q);
+            const shape_ok = q.amp_counts() * 4.0 >= @as(f32, @floatFromInt(q.pp_a));
+            if (q.amp_counts() >= sweep_min_amp and shape_ok) {
+                log_line("[sweep] carrier capped from {d} mV to {d} mV: {d} mA is enough to see, {d} mA is not worth the heat\r\n", .{
+                    @as(u32, @intFromFloat(chosen.volts * 1000.0 + 0.5)),
+                    @as(u32, @intFromFloat(q.volts * 1000.0 + 0.5)),
+                    milli(q.amps()),
+                    cur_ma,
+                });
+                chosen = q;
+            } else {
+                log_line("[sweep] carrier draws {d} mA and shrinks below the detection floor at {d} mV: it will get hot, watch it\r\n", .{
+                    cur_ma,
+                    @as(u32, @intFromFloat(q.volts * 1000.0 + 0.5)),
+                });
+            }
+        }
+        info.sweep = chosen;
+        saliency_scan(chosen);
     } else {
         log_line("[sweep] a sine still shows nothing although DC current flows: the carrier is too small to demodulate at any of these frequencies.\r\n", .{});
     }
