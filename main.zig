@@ -1187,6 +1187,24 @@ fn iv_fit(pts: []const IvPoint) IvFit {
         const a = pts[pts.len - 2];
         if (top.v > a.v * 1.3 and top.amps < a.amps * 1.15) clamped = true;
     }
+    // A curve that flattens is not a resistance: the current has hit something
+    // outside the winding. Compare the slope of the first usable segment with
+    // the last one before the straight line below is believed.
+    var sat = false;
+    {
+        var usable: [8]IvPoint = undefined;
+        var m: usize = 0;
+        for (pts) |p| {
+            if (p.amps < top.amps * 0.3 or m >= usable.len) continue;
+            usable[m] = p;
+            m += 1;
+        }
+        if (m >= 3) {
+            const s1 = (usable[1].amps - usable[0].amps) / @max(usable[1].v - usable[0].v, 1e-6);
+            const s2 = (usable[m - 1].amps - usable[m - 2].amps) / @max(usable[m - 1].v - usable[m - 2].v, 1e-6);
+            if (s2 * 2.0 < s1) sat = true;
+        }
+    }
     const slope = (n * sxy - sx * sy) / denom; // A/V
     const intercept = (sy - slope * sx) / n; // A at V = 0
     if (slope <= 0.0) return .{ .v_top = top.v, .amps_top = top.amps };
@@ -1195,7 +1213,7 @@ fn iv_fit(pts: []const IvPoint) IvFit {
         .r = 1.0 / slope,
         .v_top = top.v,
         .amps_top = top.amps,
-        .clamped = clamped,
+        .clamped = clamped or sat,
     };
 }
 
@@ -1262,7 +1280,9 @@ fn iv_scan() IvFit {
     // winding the two slopes are the same number. A gap between them is extra
     // resistance in the phase alpha leans on - and it is stated in ohms, because
     // that is the difference between a cold joint and a damaged FET.
-    if (fa.r > 0 and fb.r > 0) {
+    // Only when both curves are straight: a saturating run inflates its own
+    // slope and would report a resistance the winding does not have.
+    if (fa.r > 0 and fb.r > 0 and !fa.clamped and !fb.clamped) {
         const diff = if (fa.r > fb.r) fa.r - fb.r else fb.r - fa.r;
         const lo_r = @min(fa.r, fb.r);
         if (diff * 5.0 > lo_r) {
@@ -1371,7 +1391,9 @@ fn phase_scan() void {
         const lo = @max(@min(sa, sb), 1.0);
         if (hi / lo > worst_ratio) {
             worst_ratio = hi / lo;
-            unstable = k;
+            // Below this the two passes agree; a contact that makes and breaks
+            // moves the current by a factor, not by ten percent.
+            if (hi / lo > 1.5) unstable = k;
         }
     }
     log_line("[sweep] second pass: A {d}/{d} then {d}/{d}, B {d}/{d} then {d}/{d}, C {d}/{d} then {d}/{d} mA\r\n", .{
@@ -1614,27 +1636,35 @@ fn adc_sweep() void {
         // sweep has to climb to clear the knee, but the injection does not: cap
         // it and accept the smaller ripple, because a bridge costs more than an
         // evening and we have already lost one to this.
+        // One proportional guess is not enough with a knee in the way: the
+        // scaled voltage lands below it and carries nothing, so walk down in
+        // quarter steps and keep the lowest amplitude that still shows.
         const cap_ma: u32 = 700;
         const cur_ma = milli(chosen.amps());
         if (cur_ma > cap_ma) {
-            const scale = @as(f32, @floatFromInt(cap_ma)) / @as(f32, @floatFromInt(@max(cur_ma, 1)));
-            const v2 = chosen.volts * scale * 1.15;
-            const q = sweep_point(v2, chosen.hz, 0.0, sweep_ticks);
-            sweep_log(q);
-            const shape_ok = q.amp_counts() * 4.0 >= @as(f32, @floatFromInt(q.pp_a));
-            if (q.amp_counts() >= sweep_min_amp and shape_ok) {
+            const best_hot = chosen;
+            var got: ?SweepPoint = null;
+            var v_try = chosen.volts;
+            var step: u32 = 0;
+            while (step < 4) : (step += 1) {
+                v_try *= 0.75;
+                const q = sweep_point(v_try, chosen.hz, 0.0, sweep_ticks);
+                sweep_log(q);
+                const shape_ok = q.amp_counts() * 4.0 >= @as(f32, @floatFromInt(q.pp_a));
+                if (q.amp_counts() < sweep_min_amp or !shape_ok) break;
+                got = q;
+                if (milli(q.amps()) <= cap_ma) break;
+            }
+            if (got) |q| {
                 log_line("[sweep] carrier capped from {d} mV to {d} mV: {d} mA is enough to see, {d} mA is not worth the heat\r\n", .{
-                    @as(u32, @intFromFloat(chosen.volts * 1000.0 + 0.5)),
+                    @as(u32, @intFromFloat(best_hot.volts * 1000.0 + 0.5)),
                     @as(u32, @intFromFloat(q.volts * 1000.0 + 0.5)),
                     milli(q.amps()),
                     cur_ma,
                 });
                 chosen = q;
             } else {
-                log_line("[sweep] carrier draws {d} mA and shrinks below the detection floor at {d} mV: it will get hot, watch it\r\n", .{
-                    cur_ma,
-                    @as(u32, @intFromFloat(q.volts * 1000.0 + 0.5)),
-                });
+                log_line("[sweep] carrier draws {d} mA and disappears below the knee when it is reduced: it will get hot, so keep the run short\r\n", .{cur_ma});
             }
         }
         info.sweep = chosen;
