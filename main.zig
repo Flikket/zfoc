@@ -496,6 +496,24 @@ pub fn main() !void {
                 milli(adc_to_amps(@intCast(rb), current_offset_v[1])),
             });
         }
+        // The same hold with the opposite sign. A real current flips with it; a
+        // drifted offset on both shunts does not, and both channels reading the
+        // same value is exactly what an offset drift looks like.
+        prober.hold_volts = -2.0;
+        clocks.delay_ms(60);
+        log_line("[static] now holding -2000 mV along phase A:\r\n", .{});
+        n = 0;
+        while (n < 4) : (n += 1) {
+            clocks.delay_ms(40);
+            const ra = @atomicLoad(u32, &telemetry.raw_a, .monotonic);
+            const rb = @atomicLoad(u32, &telemetry.raw_b, .monotonic);
+            log_line("[static] ra {d} rb {d} -> ia {d} mA ib {d} mA\r\n", .{
+                ra,
+                rb,
+                milli(adc_to_amps(@intCast(ra), current_offset_v[0])),
+                milli(adc_to_amps(@intCast(rb), current_offset_v[1])),
+            });
+        }
         prober.hold = false;
         set_duty(.{ 0.5, 0.5, 0.5 });
         clocks.delay_ms(40);
@@ -612,7 +630,16 @@ pub fn main() !void {
                         milli(tr[k + 5]), milli(tr[k + 6]), milli(tr[k + 7]), milli(tr[k + 8]), milli(tr[k + 9]),
                     });
                 }
-                log_line("[pulse] axis A, high amplitude, one whole sub cycle. Ticks 0-5 forward, 6-11 reverse, then the gap.\r\n", .{});
+                const td = prober.trace_duty;
+                k = 0;
+                while (k + 10 <= td.len) : (k += 10) {
+                    log_line("[pulse] ticks {d}-{d} ccr1: {d} {d} {d} {d} {d} {d} {d} {d} {d} {d}\r\n", .{
+                        k, k + 9,
+                        td[k], td[k + 1], td[k + 2], td[k + 3], td[k + 4],
+                        td[k + 5], td[k + 6], td[k + 7], td[k + 8], td[k + 9],
+                    });
+                }
+                log_line("[pulse] axis A, high amplitude, one whole sub cycle: {d} ticks forward, {d} reverse, then the gap.\r\n", .{ prober.cfg.on_ticks, prober.cfg.off_ticks });
             }
             if (build_options.prober) {
                 // Read as a whole structure: the handler rewrites it once per
@@ -747,6 +774,9 @@ pub fn tim1cc_handler() void {
         // exactly covers the ticks it was scheduled for.
         const v_abc = prober.step(ia, ib);
         set_duty(hfi.svpwm(v_abc, vdc));
+        // What the timer was actually left holding, so the trace can separate
+        // "the bridge was never driven" from "it was driven and did not conduct".
+        prober.note_duty(@truncate(@atomicLoad(u32, @as(*const volatile u32, @ptrFromInt(tim1_base + tim1_ccr1)), .monotonic)));
         if (isr_ticks % telemetry_div == 0) {
             publish_telemetry();
             const ax = finite(prober.res.axis * (180.0 / std.math.pi), 0.0);

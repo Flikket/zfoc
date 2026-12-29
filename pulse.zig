@@ -170,6 +170,10 @@ pub const Prober = struct {
     /// model, so a slope of zero on the board means the samples are in the wrong
     /// place, and guessing where they should be has cost a flash per guess.
     trace: [40]f32 = .{0.0} ** 40,
+    /// The compare register that was actually in the timer on each of those
+    /// same ticks. The current alone cannot say whether the bridge was not
+    /// driven or whether it was driven and did not conduct.
+    trace_duty: [40]u16 = .{0} ** 40,
     trace_ready: bool = false,
     /// Largest current of *any* tick in the cycle, pulse or gap. When this is
     /// large and the per pulse peak is zero, current is flowing and the sampling
@@ -208,6 +212,18 @@ pub const Prober = struct {
 
     /// Advance one tick. Returns the voltage vector to apply, given the currents
     /// measured now.
+    /// Called right after the duty is written, so the trace can pair what was
+    /// asked of the timer with what came back from the shunt.
+    pub fn note_duty(self: *Prober, ccr: u16) void {
+        const sub = self.subTicks();
+        const cycle = 12 * sub;
+        if (self.tick == 0) return;
+        const t = (self.tick - 1) % cycle;
+        if ((self.tick - 1) / cycle == 20 and t >= sub and t < sub + self.trace.len) {
+            self.trace_duty[t - sub] = ccr;
+        }
+    }
+
     pub fn step(self: *Prober, ia: f32, ib: f32) vec3 {
         const cfg = self.cfg;
         // Boot check: hold one vector steady instead of pulsing. If current
