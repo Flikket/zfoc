@@ -419,10 +419,10 @@ pub fn main() !void {
 
     if (build_options.prober) {
         const c = prober.cfg;
-        log_line("[boot] STANDSTILL PROBER: no carrier. Pulses along three phase axes at {d}/{d} mV, {d} ticks each.\r\n", .{
-            @as(u32, @intFromFloat(c.volts_lo * 1000.0 + 0.5)),
-            @as(u32, @intFromFloat(c.volts_hi * 1000.0 + 0.5)),
+        log_line("[boot] STANDSTILL PROBER: no carrier. Pulses along three phase axes, {d} ticks each, amplitudes adapted around {d}/{d} mV.\r\n", .{
             c.on_ticks,
+            @as(u32, @intFromFloat(prober.voltsLo() * 1000.0 + 0.5)),
+            @as(u32, @intFromFloat(prober.voltsHi() * 1000.0 + 0.5)),
         });
         log_line("[boot] The bridge's threshold is a constant, so it cancels in the difference of two slopes: this is the first method here that it does not spoil.\r\n", .{});
         log_line("[boot] Move the carriage slowly through the stroke and watch the axis column in the [ind] lines.\r\n", .{});
@@ -587,7 +587,7 @@ pub fn main() !void {
                     r.cycles,
                 });
                 if (r.cycles > 40 and r.dead == r.cycles) {
-                    log_line("[ind] not one axis conducted at either amplitude: raise volts_lo/volts_hi, the knee is above {d} mV\r\n", .{@as(u32, @intFromFloat(prober.cfg.volts_lo * 500.0 + 0.5))});
+                    log_line("[ind] not one axis conducted at either amplitude: raise volts_lo/volts_hi, the knee is above {d} mV\r\n", .{@as(u32, @intFromFloat(prober.voltsLo() * 500.0 + 0.5))});
                 }
             } else {
                 log_line("[map] locked {d}.{d}% of 250 ms, mean err {d}, pos {d}.{d}, strength {d} mA\r\n", .{
