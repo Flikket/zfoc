@@ -741,7 +741,7 @@ pub fn main() !void {
                 }
                 const sal = finite(r.saliency, 0.0);
                 const sal10: u32 = @intFromFloat(sal * 10.0 + 0.5);
-                log_line("[ind] L A/B/C {d}/{d}/{d} uH, sal {d}.{d}%, axis {d}.{d} deg, pulses {d}/{d}/{d} mV, peak {d}/{d} mA, why {d}/{d}/{d}, db {d}/{d}/{d}, at {d}/{d}/{d}, dead {d}/{d}\r\n", .{
+                log_line("[ind] L A/B/C {d}/{d}/{d} uH, sal {d}.{d}%, axis {d}.{d} deg, pulses {d}/{d}/{d} mV, peak A/B/C {d}/{d}/{d}, any {d} mA, why {d}/{d}/{d}, db {d}/{d}/{d}, at {d}/{d}/{d}, dead {d}/{d}\r\n", .{
                     l_uh[0],
                     l_uh[1],
                     l_uh[2],
@@ -752,7 +752,9 @@ pub fn main() !void {
                     @as(u32, @intFromFloat(finite(r.volts_lo[0] * 1000.0, 0.0) + 0.5)),
                     @as(u32, @intFromFloat(finite(r.volts_lo[1] * 1000.0, 0.0) + 0.5)),
                     @as(u32, @intFromFloat(finite(r.volts_lo[2] * 1000.0, 0.0) + 0.5)),
-                    @as(u32, @intFromFloat(finite(r.peak_amp * 1000.0, 0.0) + 0.5)),
+                    @as(u32, @intFromFloat(finite(r.peak_axis[0] * 1000.0, 0.0) + 0.5)),
+                    @as(u32, @intFromFloat(finite(r.peak_axis[1] * 1000.0, 0.0) + 0.5)),
+                    @as(u32, @intFromFloat(finite(r.peak_axis[2] * 1000.0, 0.0) + 0.5)),
                     @as(u32, @intFromFloat(finite(r.peak_any * 1000.0, 0.0) + 0.5)),
                     r.why[0],
                     r.why[1],

@@ -113,7 +113,10 @@ pub const Result = struct {
     cycles: u32 = 0,
     /// Largest current seen during the cycle that produced this result, at the
     /// pulse ticks only and over every tick respectively.
-    peak_amp: f32 = 0.0,
+    /// Largest current seen on each axis during its own pulses. One number for
+    /// the whole cycle cannot say which axis failed to conduct, and the old
+    /// field literally held axis A at the low amplitude only.
+    peak_axis: [3]f32 = .{ 0.0, 0.0, 0.0 },
     peak_any: f32 = 0.0,
     /// Tick at which the steepest pair was found, per (axis, amplitude). If this
     /// is larger than 2 the pulse is arriving later than the schedule says.
@@ -291,9 +294,13 @@ pub const Prober = struct {
         // phase A is alpha, along B is ib, and along C is minus their sum.
         const c_now = axisCurrent(axis, ia, ib);
 
+        // One pulse per sub cycle, then the gap. Putting the second amplitude
+        // straight behind the first - which is what this did - makes the
+        // steepest pair in the window the step between them, and a pair that
+        // straddles a voltage change says nothing about inductance. Every pulse
+        // now starts from the zero current the gap guarantees.
         const in_on = w < cfg.on_ticks;
-        const in_off = w >= cfg.on_ticks and w < cfg.on_ticks + cfg.off_ticks;
-        if (in_on or in_off) self.peak[axis][amp] = @max(self.peak[axis][amp], @abs(c_now));
+        if (in_on) self.peak[axis][amp] = @max(self.peak[axis][amp], @abs(c_now));
         self.peak_any = @max(self.peak_any, @abs(c_now));
 
         // Search the pulse for the steepest pair of consecutive samples instead
@@ -306,7 +313,7 @@ pub const Prober = struct {
         // The window is widened by two ticks past the nominal end of the pulse
         // to allow for that delay, and the polarity still comes from the pulse
         // schedule, not from the data.
-        if ((in_on or in_off) and w > 0) {
+        if (in_on and w > 0) {
             const dt = 1.0 / cfg.sample_hz;
             const slope = sign * (c_now - self.prev) / dt;
             if (slope > self.best[axis][amp]) {
@@ -338,7 +345,6 @@ pub const Prober = struct {
         self.tick +%= 1;
 
         if (in_on) return axisVolts(axis, sign * volts);
-        if (in_off) return axisVolts(axis, -sign * volts);
         return vec3{ 0.0, 0.0, 0.0 };
     }
 
@@ -406,7 +412,11 @@ pub const Prober = struct {
             .axis = axis,
             .cycles = self.res.cycles + 1,
             .dead = self.res.dead + @as(u32, if (dead > 0) 1 else 0),
-            .peak_amp = self.peak[0][0],
+            .peak_axis = .{
+                @max(self.peak[0][0], self.peak[0][1]),
+                @max(self.peak[1][0], self.peak[1][1]),
+                @max(self.peak[2][0], self.peak[2][1]),
+            },
             .peak_any = self.peak_any,
             .at = self.at,
         };
