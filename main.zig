@@ -400,7 +400,11 @@ pub fn main() !void {
     adv_tim_init(cm.TIM1, 0, pwm_arr);
     cm.TIM1.CR1.CEN = 1; // the ADC is triggered from TIM1, so start it now
     // Free running cycle counter, for measuring the real interrupt rate.
+    // TRCENA alone does not start the counter: the counter has an enable bit of
+    // its own in DWT_CTRL, and without it CYCCNT stays at zero forever - which
+    // is exactly what the first attempt printed.
     mem_st(dwt_ctrl, mem_ld(dwt_ctrl) | (@as(u32, 1) << 24));
+    mem_st(dwt_control, mem_ld(dwt_control) | 1);
     mem_st(dwt_cyccnt, 0);
     log_line("[boot] step 3/7: tim1 + adc started, duty 50%\r\n", .{});
 
@@ -1083,6 +1087,7 @@ const tim1_sr: usize = 0x10; // NOT 0x04: that is CR2, where MMS = 111 holds bit
 const tim1_cc4if: u32 = 1 << 4;
 const dwt_ctrl: usize = 0xE000EDFC;
 const dwt_cyccnt: usize = 0xE0001004;
+const dwt_control: usize = 0xE0001000;
 const adc_jsqr: usize = 0x38;
 const adc_smpr1: usize = 0x0C;
 /// ADC common control register (shared by ADC1/2/3), for the internal reference.
