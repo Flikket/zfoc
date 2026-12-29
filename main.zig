@@ -574,20 +574,31 @@ pub fn main() !void {
                 // measurement cycle (about 185 Hz here, 4 Hz of printing), so a
                 // torn value would be a mixed but valid set of numbers.
                 const r = prober.res;
-                const l_uh: u32 = @intFromFloat(finite(r.l_mean * 1e6, 0.0) + 0.5);
+                var l_uh: [3]u32 = .{ 0, 0, 0 };
+                for (0..3) |k| {
+                    const l = if (r.inv[k] > 0.0) 1.0 / r.inv[k] else 0.0;
+                    l_uh[k] = @intFromFloat(finite(l * 1e6, 0.0) + 0.5);
+                }
                 const sal = finite(r.saliency, 0.0);
                 const sal10: u32 = @intFromFloat(sal * 10.0 + 0.5);
-                log_line("[ind] L {d} uH, saliency {d}.{d}%, axis {d}.{d} deg, dead {d}/{d}\r\n", .{
-                    l_uh,
+                log_line("[ind] L A/B/C {d}/{d}/{d} uH, sal {d}.{d}%, axis {d}.{d} deg, pulses {d}/{d} mV, peak {d} mA, dead {d}/{d}\r\n", .{
+                    l_uh[0],
+                    l_uh[1],
+                    l_uh[2],
                     sal10 / 10,
                     sal10 % 10,
                     at2 / 10,
                     at2 % 10,
+                    @as(u32, @intFromFloat(finite(r.volts_lo * 1000.0, 0.0) + 0.5)),
+                    @as(u32, @intFromFloat(finite(r.volts_hi * 1000.0, 0.0) + 0.5)),
+                    @as(u32, @intFromFloat(finite(r.peak_amp * 1000.0, 0.0) + 0.5)),
                     r.dead,
                     r.cycles,
                 });
-                if (r.cycles > 40 and r.dead == r.cycles) {
-                    log_line("[ind] not one axis conducted at either amplitude: raise volts_lo/volts_hi, the knee is above {d} mV\r\n", .{@as(u32, @intFromFloat(prober.voltsLo() * 500.0 + 0.5))});
+                if (r.cycles > 20 and (r.cycles % 200) < 2 and !r.ok[0] and !r.ok[1] and !r.ok[2]) {
+                    log_line("[ind] no axis conducted at {d} mV: the threshold is above that\r\n", .{@as(u32, @intFromFloat(prober.voltsHi() * 1000.0 + 0.5))});
+                } else if (r.cycles > 20 and (r.cycles % 200) < 2 and (!r.ok[0] or !r.ok[1] or !r.ok[2])) {
+                    log_line("[ind] one axis does not conduct while the others do: that phase has a higher threshold than the rest, and it is not the pulses, it is the connection.\r\n", .{});
                 }
             } else {
                 log_line("[map] locked {d}.{d}% of 250 ms, mean err {d}, pos {d}.{d}, strength {d} mA\r\n", .{
@@ -1401,10 +1412,22 @@ const IvFit = struct {
     /// The top of the curve stopped rising: something outside the winding is
     /// setting the current, so `r` below it is not a resistance.
     clamped: bool = false,
+    /// Lowest voltage at which current actually flowed. This is measured, not
+    /// extrapolated: with points that straddle a knee a straight line through
+    /// the top ones extrapolates to wherever it likes, and calling that "linear
+    /// from zero" is how a 1.5 V threshold got reported as a resistance.
+    v_start: f32 = 0.0,
 };
 
 fn iv_fit(pts: []const IvPoint) IvFit {
     if (pts.len < 2) return .{};
+    var v_start: f32 = 0.0;
+    for (pts) |p| {
+        if (p.amps > 0.1) {
+            v_start = p.v;
+            break;
+        }
+    }
     const top = pts[pts.len - 1];
     if (top.amps <= 0.0) return .{};
 
@@ -1424,9 +1447,9 @@ fn iv_fit(pts: []const IvPoint) IvFit {
         sxx += p.v * p.v;
         sxy += p.v * p.amps;
     }
-    if (n < 2) return .{ .v_top = top.v, .amps_top = top.amps };
+    if (n < 2) return .{ .v_top = top.v, .amps_top = top.amps, .v_start = v_start };
     const denom = n * sxx - sx * sx;
-    if (@abs(denom) < 1e-9) return .{ .v_top = top.v, .amps_top = top.amps };
+    if (@abs(denom) < 1e-9) return .{ .v_top = top.v, .amps_top = top.amps, .v_start = v_start };
     // A plateau means the current stopped following the voltage, so the line
     // through the top points describes the supply's limit or the driver's
     // overcurrent, not the winding. Check before believing the slope.
@@ -1477,10 +1500,11 @@ fn iv_print(name: []const u8, fit: IvFit) void {
         log_line("[sweep] iv {s}: no current at any voltage\r\n", .{name});
         return;
     }
-    const vt100: u32 = @intFromFloat(fit.vth * 100.0 + 0.5);
+    const onset = if (fit.v_start > fit.vth) fit.v_start else fit.vth;
+    const vt100: u32 = @intFromFloat(onset * 100.0 + 0.5);
     const r100: u32 = @intFromFloat(fit.r * 100.0 + 0.5);
     const ma: u32 = @intCast(@max(milli(fit.amps_top), 0));
-    if (fit.vth < 0.3) {
+    if (onset < 0.3) {
         log_line("[sweep] iv {s}: linear from zero, {d}.{d:0>2} Ohm ({d} mA at {d} mV)\r\n", .{ name, r100 / 100, r100 % 100, ma, @as(u32, @intFromFloat(fit.v_top * 1000.0 + 0.5)) });
     } else {
         log_line("[sweep] iv {s}: starts {d}.{d:0>2} V above zero, then {d}.{d:0>2} Ohm ({d} mA at {d} mV)\r\n", .{ name, vt100 / 100, vt100 % 100, r100 / 100, r100 % 100, ma, @as(u32, @intFromFloat(fit.v_top * 1000.0 + 0.5)) });

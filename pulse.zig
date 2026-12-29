@@ -87,6 +87,11 @@ pub const Config = struct {
 pub const Result = struct {
     /// 1/L along each phase axis, in 1/H.
     inv: [3]f32 = .{ 0.0, 0.0, 0.0 },
+    /// True if that axis produced a usable fit in the last cycle.
+    ok: [3]bool = .{ false, false, false },
+    /// Amplitudes in use for that cycle.
+    volts_lo: f32 = 0.0,
+    volts_hi: f32 = 0.0,
     /// Mean inductance seen along the three axes, in H.
     l_mean: f32 = 0.0,
     /// Modulation depth of 1/L with angle, in percent.
@@ -248,11 +253,11 @@ pub const Prober = struct {
 
     fn compute(self: *Prober) void {
         var inv = self.res.inv;
+        var ok = self.res.ok;
         var dead: u32 = 0;
         // Mean of intercept_lo / intercept_hi over the axes whose pulses both
         // conducted: it is eff_lo/(eff_lo + dV) and needs no knowledge of L.
-        var r_sum: f32 = 0.0;
-        var r_n: u32 = 0;
+        var r_worst: f32 = 1.0;
 
         for (0..3) |k| {
             // Intercept of slope against current, per amplitude: v_eff/L with
@@ -263,6 +268,7 @@ pub const Prober = struct {
             if (b_lo == null or b_hi == null) {
                 // Fewer than three samples, i.e. one of the two pulses did not
                 // conduct. Say so instead of quietly averaging nothing.
+                ok[k] = false;
                 dead += 1;
                 continue;
             }
@@ -270,14 +276,19 @@ pub const Prober = struct {
             if (@abs(db) < 1.0e3) {
                 // Less than 0.05 A per tick between the two amplitudes: nothing
                 // conducted, so the pulses never beat the threshold.
+                ok[k] = false;
                 dead += 1;
                 continue;
             }
             const l = (self.volts_hi - self.volts_lo) / db;
             inv[k] = 1.0 / l;
+            ok[k] = true;
             if (b_hi.? > 1e-3) {
-                r_sum += b_lo.? / b_hi.?;
-                r_n += 1;
+                // The axis with the smallest ratio is the one whose pulse is
+                // closest to the threshold. Adapting on the mean lets that axis
+                // starve while the other two are comfortable, which is exactly
+                // what a bridge with one high threshold phase does.
+                r_worst = @min(r_worst, b_lo.? / b_hi.?);
             }
         }
 
@@ -290,6 +301,9 @@ pub const Prober = struct {
 
         self.res = .{
             .inv = inv,
+            .ok = ok,
+            .volts_lo = self.volts_lo,
+            .volts_hi = self.volts_hi,
             .l_mean = if (c > 0.0) 1.0 / c else 0.0,
             .saliency = if (c > 0.0) 100.0 * depth / c else 0.0,
             .axis = axis,
@@ -303,8 +317,8 @@ pub const Prober = struct {
         // factor of two, so aim at a current instead of at a voltage.
         const cfg = self.cfg;
         const dv = self.volts_hi - self.volts_lo;
-        if (r_n > 0 and r_sum / @as(f32, @floatFromInt(r_n)) < 0.98) {
-            const r = r_sum / @as(f32, @floatFromInt(r_n));
+        if (r_worst < 0.95) {
+            const r = r_worst;
             const eff_lo = dv * r / (1.0 - r);
             const adjust = std.math.clamp(cfg.eff_lo_volts - eff_lo, -0.4, 0.4);
             self.volts_lo = std.math.clamp(self.volts_lo + adjust, 1.5, cfg.max_volts);
