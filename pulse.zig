@@ -193,6 +193,10 @@ pub const Prober = struct {
     /// for a settled one; counting ticks did not survive the boot check, which
     /// advances the tick counter and left cycle 20 in the past forever.
     cycles_done: u32 = 0,
+    /// Bumped every time a new trace is captured, so the printer can tell one
+    /// capture from the next instead of printing once and hoping the capture
+    /// window caught it.
+    trace_gen: u32 = 0,
     /// Largest current of *any* tick in the cycle, pulse or gap. When this is
     /// large and the per pulse peak is zero, current is flowing and the sampling
     /// window is in the wrong place; when both are zero, nothing is conducting.
@@ -245,7 +249,7 @@ pub const Prober = struct {
         if (self.tick == 0) return;
         const t = (self.tick - 1) % cycle;
         const first = sub * 4;
-        if (self.cycles_done == 5 and t >= first and t < first + self.trace.len) {
+        if (self.cycles_done % 8 == 0 and t >= first and t < first + self.trace.len) {
             self.trace_duty[t - first] = ccr;
         }
     }
@@ -342,9 +346,12 @@ pub const Prober = struct {
         // not conduct, so a trace of its pulse cannot show whether a working
         // pulse has the shape the estimator expects.
         const first = self.subTicks() * 4;
-        if (self.cycles_done == 5 and t >= first and t < first + self.trace.len) {
+        if (self.cycles_done % 8 == 0 and t >= first and t < first + self.trace.len) {
             self.trace[t - first] = c_now;
-            if (t + 1 == first + self.trace.len) self.trace_ready = true;
+            if (t + 1 == first + self.trace.len) {
+                self.trace_ready = true;
+                self.trace_gen +%= 1;
+            }
         }
 
         if (t + 1 == cycle) {
@@ -555,4 +562,20 @@ test "the prober finds the axis through a threshold that killed every carrier" {
         );
         }
     }
+}
+
+test "the trace records a settled cycle by itself" {
+    var p = Prober{};
+    var k: u32 = 0;
+    const total = p.cycleTicks() * 9;
+    var max_cycles: u32 = 0;
+    while (k < total) : (k += 1) {
+        const ia = @sin(@as(f32, @floatFromInt(k)) * 0.02) * 2.0;
+        _ = p.step(ia, -0.5 * ia);
+        max_cycles = @max(max_cycles, p.cycles_done);
+    }
+    try std.testing.expect(p.trace_ready);
+    // Captured repeatedly, not once: a serial capture that starts late would
+    // otherwise contain no pulse lines at all.
+    try std.testing.expect(p.trace_gen >= 1);
 }

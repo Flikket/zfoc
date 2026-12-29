@@ -105,7 +105,7 @@ var map_last_seq: u32 = 0xFFFF_FFFF;
 /// Consecutive quarter second windows in which nothing at all locked.
 var no_lock_windows: u32 = 0;
 var fault_reported: u32 = 0;
-var trace_printed: u32 = 0;
+var trace_last_gen: u32 = 0;
 
 /// Repeat the boot banner every N telemetry frames (50 Hz * 12 s).
 const banner_period: u32 = 600;
@@ -703,8 +703,8 @@ pub fn main() !void {
                 log_line("[fault] nFAULT went low: the driver shut its outputs down. Bridge parked, injection stopped.\r\n", .{});
                 log_line("[fault] sr1 is unreadable (SPI DEAD), so the cause is not in the log: overcurrent, overtemperature or undervoltage. Power cycle and watch nf: - if it comes back 1 the board survived.\r\n", .{});
             }
-            if (build_options.prober and prober.trace_ready and trace_printed == 0) {
-                trace_printed = 1;
+            if (build_options.prober and prober.trace_gen != trace_last_gen) {
+                trace_last_gen = prober.trace_gen;
                 // The shape of one pulse, in mA, one number per interrupt, next
                 // to the compare register that produced it: one pulse per sub
                 // cycle, then the gap. If the current starts later than tick 1
