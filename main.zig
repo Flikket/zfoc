@@ -197,6 +197,12 @@ const isr_diag = struct {
     /// is wrong by that factor - and this settles it with a number.
     var period_cyc: u32 = 0;
     var last_cyc: u32 = 0;
+    /// Ticks where the two shunt channels did not both have fresh data when the
+    /// handler arrived. Reading one now and the other a period later mixes two
+    /// instants, and on a rising current that shows up as a sum that is not the
+    /// sum of anything. The lag figure alternates between zero and a full pulse
+    /// on the bench, which is what a race looks like; this counts it.
+    var skew: u32 = 0;
     // synchronous demodulator on the raw counts
     /// Times the handler was still running when the next period's flag arrived.
     /// A control loop that does not fit in its period loses samples, and a lost
@@ -559,7 +565,7 @@ pub fn main() !void {
             // Raw counts, the duty actually in the timer and whether the handler
             // has been parking the bridge: "0 mA" on its own cannot say whether
             // that is no current, no conversion, or a bridge that was shut down.
-            log_line("[static] vbus {d}.{d} V, ia {d} mA ib {d} mA | nf {d} parked {d} ccr {d}/{d}/{d} raw {d}/{d}/{d} miss {d} isr {d} cyc\r\n", .{
+            log_line("[static] vbus {d}.{d} V, ia {d} mA ib {d} mA | nf {d} parked {d} ccr {d}/{d}/{d} raw {d}/{d}/{d} miss {d} isr {d} cyc skew {d}\r\n", .{
                 vb10 / 10,
                 vb10 % 10,
                 milli(isr_diag.ia),
@@ -574,6 +580,7 @@ pub fn main() !void {
                 isr_diag.raw_c,
                 isr_diag.adc_misses,
                 isr_diag.period_cyc,
+                isr_diag.skew,
             });
         }
         // The same hold with the opposite sign. A real current flips with it; a
@@ -590,7 +597,7 @@ pub fn main() !void {
             // Raw counts, the duty actually in the timer and whether the handler
             // has been parking the bridge: "0 mA" on its own cannot say whether
             // that is no current, no conversion, or a bridge that was shut down.
-            log_line("[static] vbus {d}.{d} V, ia {d} mA ib {d} mA | nf {d} parked {d} ccr {d}/{d}/{d} raw {d}/{d}/{d} miss {d} isr {d} cyc\r\n", .{
+            log_line("[static] vbus {d}.{d} V, ia {d} mA ib {d} mA | nf {d} parked {d} ccr {d}/{d}/{d} raw {d}/{d}/{d} miss {d} isr {d} cyc skew {d}\r\n", .{
                 vb10 / 10,
                 vb10 % 10,
                 milli(isr_diag.ia),
@@ -605,6 +612,7 @@ pub fn main() !void {
                 isr_diag.raw_c,
                 isr_diag.adc_misses,
                 isr_diag.period_cyc,
+                isr_diag.skew,
             });
         }
         // Same 2 V, three shapes. A square with one edge per period against a
@@ -882,6 +890,16 @@ pub fn tim1cc_handler() void {
         if (isr_ticks % telemetry_div == 0) publish_telemetry();
         return;
     };
+    // Both shunts must have converted from the same trigger before either is
+    // read. If one is not ready, the two results would come from different
+    // periods and their sum would be a fiction - skip the tick and say so.
+    if ((mem_ld(adc2_base + adc_sr) & adc_jeoc) == 0 or
+        (mem_ld(adc3_base + adc_sr) & adc_jeoc) == 0)
+    {
+        isr_diag.skew +%= 1;
+        if (isr_ticks % telemetry_div == 0) publish_telemetry();
+        return;
+    }
     const raw_b = adc_read_fast(adc2_base) orelse {
         isr_diag.adc_misses +%= 1;
         if (isr_ticks % telemetry_div == 0) publish_telemetry();
