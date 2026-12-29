@@ -464,7 +464,7 @@ fn deadZone(v: f32, knee: f32) f32 {
     return sign * @max(0.0, @abs(v) - knee);
 }
 
-const Motor = struct {
+pub const Motor = struct {
     ld: f32 = 120e-6,
     lq: f32 = 200e-6,
     rs: f32 = 0.15,
@@ -498,7 +498,7 @@ const Motor = struct {
         return u / 8388608.0 - 1.0; // -1 .. 1
     }
 
-    fn step(self: *Motor, v_abc_in: vec3, dt: f32) void {
+    pub fn step(self: *Motor, v_abc_in: vec3, dt: f32) void {
         const v_abc: vec3 = .{
             deadZone(v_abc_in[0], self.knee),
             deadZone(v_abc_in[1], self.knee),
@@ -512,7 +512,7 @@ const Motor = struct {
         self.theta = wrapTau(self.theta + self.omega * dt);
     }
 
-    fn currents(self: *Motor) vec2 {
+    pub fn currents(self: *Motor) vec2 {
         const ab = inv_park(.{ self.i_d, self.i_q }, self.theta);
         // ia = i_alpha, ib = (sqrt(3)*i_beta - i_alpha)/2
         const sign: f32 = if (self.invert) -1.0 else 1.0;

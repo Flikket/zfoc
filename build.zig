@@ -27,6 +27,11 @@ pub fn build(b: *std.Build) !void {
     // is which kind of knee this bridge has.
     const square = b.option(bool, "square", "square carrier instead of a sine (default true)") orelse true;
     opts.addOption(bool, "square", square);
+    // Standstill prober instead of any carrier. See pulse.zig: the bridge's
+    // per phase threshold cancels in the difference of two current slopes, which
+    // is the only method so far that it does not spoil.
+    const prober_mode = b.option(bool, "prober", "standstill pulse prober, no carrier (default true)") orelse true;
+    opts.addOption(bool, "prober", prober_mode);
     const optimize: std.builtin.OptimizeMode = if (debug) .Debug else .ReleaseFast;
     const tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -36,8 +41,17 @@ pub fn build(b: *std.Build) !void {
         }),
     });
     const run_tests = b.addRunArtifact(tests);
-    const test_step = b.step("test", "Run the HFI observer tests on the host");
+    const pulse_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("pulse.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+    const run_pulse_tests = b.addRunArtifact(pulse_tests);
+    const test_step = b.step("test", "Run the observer and prober tests on the host");
     test_step.dependOn(&run_tests.step);
+    test_step.dependOn(&run_pulse_tests.step);
 
     const elf = b.addExecutable(.{
         .name = exec_name,

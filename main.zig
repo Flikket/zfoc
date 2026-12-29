@@ -104,7 +104,12 @@ const banner_period: u32 = 600;
 // Global state (filled by the TIM1 CC interrupt, read by main)
 // ---------------------------------------------------------------------------
 
-var observer: hfi.Observer = undefined; // initialised in main() by setup_timing()
+const pulse = @import("pulse.zig");
+
+var observer: hfi.Observer = undefined;
+/// Standstill inductance prober, used instead of the observer's carrier when
+/// `-Dprober` is on.
+var prober: pulse.Prober = pulse.Prober.init(.{}); // initialised in main() by setup_timing()
 var current_offset_v: [2]f32 = .{ 0.85, 0.85 };
 /// The same offsets in ADC counts: the raw-count demodulator in the interrupt
 /// works on counts, so it needs the centre as a count, not as a voltage.
@@ -412,7 +417,19 @@ pub fn main() !void {
 
     send_banner();
 
-    if (!info.observer_ok and info.phase_missing == null) {
+    if (build_options.prober) {
+        const c = prober.cfg;
+        log_line("[boot] STANDSTILL PROBER: no carrier. Pulses along three phase axes at {d}/{d} mV, {d} ticks each.\r\n", .{
+            @as(u32, @intFromFloat(c.volts_lo * 1000.0 + 0.5)),
+            @as(u32, @intFromFloat(c.volts_hi * 1000.0 + 0.5)),
+            c.on_ticks,
+        });
+        log_line("[boot] The bridge's threshold is a constant, so it cancels in the difference of two slopes: this is the first method here that it does not spoil.\r\n", .{});
+        log_line("[boot] Move the carriage slowly through the stroke and watch the axis column in the [ind] lines.\r\n", .{});
+        log_line("[boot] 'dead' counts cycles where no axis conducted: if it climbs, the pulses are under the knee.\r\n", .{});
+    }
+
+    if (!info.observer_ok and info.phase_missing == null and !build_options.prober) {
         // Neither sign converged at boot, but that is measured at one position
         // of the carriage and this motor's saliency is strongly position
         // dependent. Run anyway to map the stroke, and park the bridge if half a
@@ -552,22 +569,46 @@ pub fn main() !void {
                 log_line("[fault] nFAULT went low: the driver shut its outputs down. Bridge parked, injection stopped.\r\n", .{});
                 log_line("[fault] sr1 is unreadable (SPI DEAD), so the cause is not in the log: overcurrent, overtemperature or undervoltage. Power cycle and watch nf: - if it comes back 1 the board survived.\r\n", .{});
             }
-            log_line("[map] locked {d}.{d}% of 250 ms, mean err {d}, pos {d}.{d}, strength {d} mA\r\n", .{
-                lp / 10, lp % 10, me, at2 / 10, at2 % 10, car,
-            });
-            if (lp >= 100) {
-                no_lock_windows = 0;
+            if (build_options.prober) {
+                // Read as a whole structure: the handler rewrites it once per
+                // measurement cycle (about 185 Hz here, 4 Hz of printing), so a
+                // torn value would be a mixed but valid set of numbers.
+                const r = prober.res;
+                const l_uh: u32 = @intFromFloat(finite(r.l_mean * 1e6, 0.0) + 0.5);
+                const sal = finite(r.saliency, 0.0);
+                const sal10: u32 = @intFromFloat(sal * 10.0 + 0.5);
+                log_line("[ind] L {d} uH, saliency {d}.{d}%, axis {d}.{d} deg, dead {d}/{d}\r\n", .{
+                    l_uh,
+                    sal10 / 10,
+                    sal10 % 10,
+                    at2 / 10,
+                    at2 % 10,
+                    r.dead,
+                    r.cycles,
+                });
+                if (r.cycles > 40 and r.dead == r.cycles) {
+                    log_line("[ind] not one axis conducted at either amplitude: raise volts_lo/volts_hi, the knee is above {d} mV\r\n", .{@as(u32, @intFromFloat(prober.cfg.volts_lo * 500.0 + 0.5))});
+                }
             } else {
-                no_lock_windows += 1;
-                if (no_lock_windows > 120) {
-                    set_duty(.{ 0.5, 0.5, 0.5 });
-                    log_line("[boot] HFI DISABLED: 30 s of carrier without a single locked window. Bridge parked at 50%.\r\n", .{});
-                    var quiet: u32 = 0;
-                    while (true) {
-                        quiet +%= 1;
-                        if (quiet == 40_000_000) {
-                            quiet = 0;
-                            log_line("[boot] still waiting: no lock anywhere on the stroke, bridge parked at 50%\r\n", .{});
+                log_line("[map] locked {d}.{d}% of 250 ms, mean err {d}, pos {d}.{d}, strength {d} mA\r\n", .{
+                    lp / 10, lp % 10, me, at2 / 10, at2 % 10, car,
+                });
+            }
+            if (!build_options.prober) {
+                if (lp >= 100) {
+                    no_lock_windows = 0;
+                } else {
+                    no_lock_windows += 1;
+                    if (no_lock_windows > 120) {
+                        set_duty(.{ 0.5, 0.5, 0.5 });
+                        log_line("[boot] HFI DISABLED: 30 s of carrier without a single locked window. Bridge parked at 50%.\r\n", .{});
+                        var quiet: u32 = 0;
+                        while (true) {
+                            quiet +%= 1;
+                            if (quiet == 40_000_000) {
+                                quiet = 0;
+                                log_line("[boot] still waiting: no lock anywhere on the stroke, bridge parked at 50%\r\n", .{});
+                            }
                         }
                     }
                 }
@@ -629,6 +670,25 @@ pub fn tim1cc_handler() void {
     isr_diag.ia = ia;
     isr_diag.ib = ib;
     block.update(ia, ib);
+
+    if (build_options.prober) {
+        // Pulses along three phase axes at two amplitudes. Each returns the
+        // voltage for the next tick; the current is measured here, so the pulse
+        // exactly covers the ticks it was scheduled for.
+        const v_abc = prober.step(ia, ib);
+        set_duty(hfi.svpwm(v_abc, vdc));
+        if (isr_ticks % telemetry_div == 0) {
+            publish_telemetry();
+            const ax = finite(prober.res.axis * (180.0 / std.math.pi), 0.0);
+            @atomicStore(u32, &telemetry.angle_deg10, @intFromFloat(ax * 10.0 + 0.5), .monotonic);
+        }
+        if (isr_ticks % (5 * telemetry_div) == 0) {
+            isr_diag.map_seq +%= 1;
+            @atomicStore(u32, &telemetry.map_seq, isr_diag.map_seq, .monotonic);
+        }
+        if (cm.TIM1.SR.CC4IF == 1) isr_diag.overruns +%= 1;
+        return;
+    }
 
     // HFI observer: infer the rotor position, return the voltages to apply
     const v_abc = observer.step(ia, ib);
@@ -1877,11 +1937,15 @@ fn adc_sweep() void {
             }
         }
         info.sweep = chosen;
-        const cal = calibrate_saliency_sign(chosen.volts, chosen.hz);
-        info.saliency_sign = cal.sign;
-        observer.cfg.saliency_sign = cal.sign;
-        if (!cal.converged) info.observer_ok = false;
-        saliency_scan(chosen);
+        if (build_options.prober) {
+            log_line("[sweep] the prober runs on pulses, not on a carrier: no saliency sign to calibrate\r\n", .{});
+        } else {
+            const cal = calibrate_saliency_sign(chosen.volts, chosen.hz);
+            info.saliency_sign = cal.sign;
+            observer.cfg.saliency_sign = cal.sign;
+            if (!cal.converged) info.observer_ok = false;
+            saliency_scan(chosen);
+        }
     } else {
         log_line("[sweep] a sine still shows nothing although DC current flows: the carrier is too small to demodulate at any of these frequencies.\r\n", .{});
     }
