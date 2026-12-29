@@ -538,12 +538,22 @@ pub fn main() !void {
             clocks.delay_ms(40);
             const vb = isr_diag.vbus;
             const vb10: u32 = @intFromFloat(finite(vb * 10.0, 0.0) + 0.5);
-            log_line("[static] vbus {d}.{d} V, ia {d} mA ib {d} mA, isr {d}, miss {d}\r\n", .{
+            // Raw counts, the duty actually in the timer and whether the handler
+            // has been parking the bridge: "0 mA" on its own cannot say whether
+            // that is no current, no conversion, or a bridge that was shut down.
+            log_line("[static] vbus {d}.{d} V, ia {d} mA ib {d} mA | nf {d} parked {d} ccr {d}/{d}/{d} raw {d}/{d}/{d} miss {d}\r\n", .{
                 vb10 / 10,
                 vb10 % 10,
                 milli(isr_diag.ia),
                 milli(isr_diag.ib),
-                isr_ticks,
+                isr_diag.nfault,
+                isr_diag.fault_held,
+                mem_ld(tim1_base + tim1_ccr1),
+                mem_ld(tim1_base + tim1_ccr2),
+                mem_ld(tim1_base + tim1_ccr3),
+                isr_diag.raw_a,
+                isr_diag.raw_b,
+                isr_diag.raw_c,
                 isr_diag.adc_misses,
             });
         }
@@ -558,12 +568,22 @@ pub fn main() !void {
             clocks.delay_ms(40);
             const vb = isr_diag.vbus;
             const vb10: u32 = @intFromFloat(finite(vb * 10.0, 0.0) + 0.5);
-            log_line("[static] vbus {d}.{d} V, ia {d} mA ib {d} mA, isr {d}, miss {d}\r\n", .{
+            // Raw counts, the duty actually in the timer and whether the handler
+            // has been parking the bridge: "0 mA" on its own cannot say whether
+            // that is no current, no conversion, or a bridge that was shut down.
+            log_line("[static] vbus {d}.{d} V, ia {d} mA ib {d} mA | nf {d} parked {d} ccr {d}/{d}/{d} raw {d}/{d}/{d} miss {d}\r\n", .{
                 vb10 / 10,
                 vb10 % 10,
                 milli(isr_diag.ia),
                 milli(isr_diag.ib),
-                isr_ticks,
+                isr_diag.nfault,
+                isr_diag.fault_held,
+                mem_ld(tim1_base + tim1_ccr1),
+                mem_ld(tim1_base + tim1_ccr2),
+                mem_ld(tim1_base + tim1_ccr3),
+                isr_diag.raw_a,
+                isr_diag.raw_b,
+                isr_diag.raw_c,
                 isr_diag.adc_misses,
             });
         }
