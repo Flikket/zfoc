@@ -189,6 +189,10 @@ pub const Prober = struct {
     /// driven or whether it was driven and did not conduct.
     trace_duty: [40]u16 = .{0} ** 40,
     trace_ready: bool = false,
+    /// Measurement cycles completed since the prober started. The trace waits
+    /// for a settled one; counting ticks did not survive the boot check, which
+    /// advances the tick counter and left cycle 20 in the past forever.
+    cycles_done: u32 = 0,
     /// Largest current of *any* tick in the cycle, pulse or gap. When this is
     /// large and the per pulse peak is zero, current is flowing and the sampling
     /// window is in the wrong place; when both are zero, nothing is conducting.
@@ -240,8 +244,9 @@ pub const Prober = struct {
         const cycle = 12 * sub;
         if (self.tick == 0) return;
         const t = (self.tick - 1) % cycle;
-        if ((self.tick - 1) / cycle == 20 and t >= sub and t < sub + self.trace.len) {
-            self.trace_duty[t - sub] = ccr;
+        const first = sub * 4;
+        if (self.cycles_done == 5 and t >= first and t < first + self.trace.len) {
+            self.trace_duty[t - first] = ccr;
         }
     }
 
@@ -333,14 +338,19 @@ pub const Prober = struct {
         // One settled sub cycle, not the first one: the first cycle runs while
         // the bridge is still being switched on and its trace was all zeros.
         // Sub cycle 1 is axis A, positive, high amplitude.
-        const first = self.subTicks();
-        const cyc = self.tick / cycle;
-        if (cyc == 20 and t >= first and t < first + self.trace.len) {
+        // Sub cycle 4 is the first pulse of axis B. Axis A is the one that does
+        // not conduct, so a trace of its pulse cannot show whether a working
+        // pulse has the shape the estimator expects.
+        const first = self.subTicks() * 4;
+        if (self.cycles_done == 5 and t >= first and t < first + self.trace.len) {
             self.trace[t - first] = c_now;
             if (t + 1 == first + self.trace.len) self.trace_ready = true;
         }
 
-        if (t + 1 == cycle) self.compute();
+        if (t + 1 == cycle) {
+            self.compute();
+            self.cycles_done +%= 1;
+        }
 
         self.tick +%= 1;
 

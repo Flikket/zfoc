@@ -705,10 +705,12 @@ pub fn main() !void {
             }
             if (build_options.prober and prober.trace_ready and trace_printed == 0) {
                 trace_printed = 1;
-                // The shape of one pulse, in mA, one number per interrupt:
-                // 4 ticks forward, 4 reverse, 18 of gap. If the current starts
-                // later than tick 1 the timer is reloading the duty a period
-                // late, and the sampling window has to move to match.
+                // The shape of one pulse, in mA, one number per interrupt, next
+                // to the compare register that produced it: one pulse per sub
+                // cycle, then the gap. If the current starts later than tick 1
+                // the timer reloads the duty a period late and the sampling
+                // window has to move; if it never starts, the bridge is not
+                // conducting at all.
                 const tr = prober.trace;
                 var k: usize = 0;
                 while (k + 10 <= tr.len) : (k += 10) {
@@ -727,7 +729,7 @@ pub fn main() !void {
                         td[k + 5], td[k + 6], td[k + 7], td[k + 8], td[k + 9],
                     });
                 }
-                log_line("[pulse] axis A, high amplitude, one whole sub cycle: {d} ticks forward, {d} reverse, then the gap.\r\n", .{ prober.cfg.on_ticks, prober.cfg.off_ticks });
+                log_line("[pulse] axis B, low amplitude: {d} ticks of pulse, then the gap. mA on top, the compare register below.\r\n", .{prober.cfg.on_ticks});
             }
             if (build_options.prober) {
                 // Read as a whole structure: the handler rewrites it once per
