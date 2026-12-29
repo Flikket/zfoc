@@ -484,6 +484,19 @@ pub fn main() !void {
         prober.hold_volts = 2.0;
         clocks.delay_ms(60);
         log_line("[static] holding 2000 mV along phase A, current every 40 ms:\r\n", .{});
+        {
+            // Which pin each converter is actually on. Before the fix both read
+            // channel 0 and agreed with each other on every line.
+            clocks.delay_ms(40);
+            const a0 = adc_read_channel(adc1_base, 0);
+            const a10 = adc_read_channel(adc1_base, 10);
+            const a11 = adc_read_channel(adc1_base, 11);
+            const b0 = adc_read_channel(adc2_base, 0);
+            const b11 = adc_read_channel(adc2_base, 11);
+            log_line("[static] channels: adc1 ch0 {d} ch10 {d} ch11 {d} | adc2 ch0 {d} ch11 {d}\r\n", .{
+                a0 orelse 0, a10 orelse 0, a11 orelse 0, b0 orelse 0, b11 orelse 0,
+            });
+        }
         var n: u32 = 0;
         while (n < 8) : (n += 1) {
             clocks.delay_ms(40);
@@ -1061,6 +1074,20 @@ fn adc_read_vrefint() ?u16 {
     mem_st(adc1_base + adc_jsqr, jsqr);
     mem_st(adc1_base + adc_smpr1, smpr1);
     mem_st(adc_ccr, mem_ld(adc_ccr) & ~adc_ccr_tsvrefe);
+    return v;
+}
+
+/// Read one injected channel by hand, in both sequence slots. Used to prove
+/// which pin a converter is really on.
+fn adc_read_channel(adc_base: usize, chan: u5) ?u16 {
+    const jsqr = mem_ld(adc_base + adc_jsqr);
+    const sr = mem_ld(adc_base + adc_sr);
+    if (sr & adc_jeoc != 0) mem_st(adc_base + adc_sr, sr & ~adc_jeoc);
+    _ = mem_ld(adc_base + adc_jdr1);
+    mem_st(adc_base + adc_jsqr, (@as(u32, chan) << 15) | chan);
+    _ = adc_read_timeout(adc_base, 400_000);
+    const v = adc_read_timeout(adc_base, 400_000);
+    mem_st(adc_base + adc_jsqr, jsqr);
     return v;
 }
 
@@ -2321,7 +2348,13 @@ fn adc1_init() void {
     adc.CR2.ALIGN = 0;
     adc.SMPR1.SMPx_x = 0b00000_001_001_001_001_001_001_001_001_001;
     adc.SMPR2.SMPx_x = 0b00000_001_001_001_001_001_001_001_001_001;
-    adc.JSQR.JSQ4 = 10;
+    // JL is 0, so exactly one conversion runs - and which slot it takes is the
+    // thing this file already got wrong once, in adc_read_vrefint: writing JSQ4
+    // alone left the converted channel at its reset value of 0, which is PA0 on
+    // both converters. That is why ia and ib agreed to a count, why neither
+    // changed when the vector reversed, and why the pulses read zero: the shunts
+    // were never converted at all. Write both slots, JSQ1 and JSQ4.
+    mem_st(adc1_base + adc_jsqr, (@as(u32, 10) << 15) | 10);
     adc.SR.* = @bitCast(@as(u32, 0));
     adc.CR2.ADON = 1;
 }
@@ -2334,7 +2367,8 @@ fn adc2_init() void {
     adc.CR2.ALIGN = 0;
     adc.SMPR1.SMPx_x = 0b00000_001_001_001_001_001_001_001_001_001;
     adc.SMPR2.SMPx_x = 0b00000_001_001_001_001_001_001_001_001_001;
-    adc.JSQR.JSQ4 = 11;
+    // Channel 11, in both slots: see adc1_init.
+    mem_st(adc2_base + adc_jsqr, (@as(u32, 11) << 15) | 11);
     adc.SR.* = @bitCast(@as(u32, 0));
     adc.CR2.ADON = 1;
 }
