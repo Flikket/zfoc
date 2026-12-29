@@ -21,6 +21,12 @@ pub fn build(b: *std.Build) !void {
     const vdc_volts = b.option(f32, "vdc", "DC bus voltage in volts (default 12)") orelse 12.0;
     const opts = b.addOptions();
     opts.addOption(f32, "vdc", vdc_volts);
+    // Square carrier instead of a sine. Measured on the model: exact on a clean
+    // bridge, but no better than the sine against a conduction threshold in
+    // series with each phase. Default on, because the next question at the bench
+    // is which kind of knee this bridge has.
+    const square = b.option(bool, "square", "square carrier instead of a sine (default true)") orelse true;
+    opts.addOption(bool, "square", square);
     const optimize: std.builtin.OptimizeMode = if (debug) .Debug else .ReleaseFast;
     const tests = b.addTest(.{
         .root_module = b.createModule(.{

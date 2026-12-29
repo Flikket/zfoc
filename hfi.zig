@@ -194,7 +194,23 @@ pub const Lpf2 = struct {
 // Observer
 // ---------------------------------------------------------------------------
 
+/// How the carrier is applied.
+///
+/// `sine` needs the response to be *linear* in voltage: a dead zone clips the
+/// sine every cycle, the demodulated signal picks up a phase error and the angle
+/// comes out biased - measured as 13 degrees with a 1.2 V knee, and as a loop
+/// that never settles on a bridge that has one.
+///
+/// `square` alternates the full +V and -V and looks at the *difference* between
+/// the currents at the ends of two consecutive half periods. A symmetric dead
+/// zone subtracts the same amount from both, so it reduces the amplitude and
+/// leaves the difference intact, and any DC offset in the current cancels too.
+pub const Injection = enum { sine, square };
+
 pub const Config = struct {
+    /// Which carrier to use.
+    injection: Injection = .sine,
+
     /// Rate at which `step()` is called, i.e. the PWM (= current sampling)
     /// frequency. With TIM1 centre aligned, ARR = 2099 and a 168 MHz timer
     /// clock this is 40 kHz.
@@ -281,6 +297,12 @@ pub const Observer = struct {
     lpf_d: Lpf2,
     lpf_q: Lpf2,
 
+    /// Square carrier state: sign of the current half period, the estimate frame
+    /// current at the end of the previous one, and whether that is meaningful.
+    sq_sign: f32 = 1.0,
+    sq_end: vec2 = .{ 0.0, 0.0 },
+    sq_valid: bool = false,
+
     pub fn init(cfg: Config) Observer {
         return .{
             .cfg = cfg,
@@ -316,6 +338,8 @@ pub const Observer = struct {
         const st = th.s;
         const ct = th.c;
         const i_dq = parkST(clarkeAB(.{ ia, ib }), st, ct);
+
+        if (cfg.injection == .square) return self.stepSquare(i_dq, st, ct);
 
         // 3) synchronous demodulation: the inductive response is in
         //    quadrature with the injected cos(), hence the sin() reference
@@ -369,6 +393,60 @@ pub const Observer = struct {
 
         // 6) inject along the estimated d-axis
         return inv_clarke(invParkST(.{ cfg.inject_volts * c_h, 0.0 }, st, ct));
+    }
+
+    /// Square carrier: +V for the first half of the period, -V for the second,
+    /// and the position comes from the *difference* between the currents at the
+    /// ends of two consecutive halves. A dead zone subtracts the same voltage
+    /// from both halves and cancels; so does any DC offset in the current, which
+    /// is why this works on a bridge where the sine did not.
+    ///
+    /// The angle is recovered exactly as before: a half period response along
+    /// the estimated d-axis has a q component proportional to sin(2*dTheta) when
+    /// the estimate is off by dTheta, because the true inverse inductance matrix
+    /// is diagonal in the rotor frame and not in ours.
+    fn stepSquare(self: *Observer, i_dq: vec2, st: f32, ct: f32) vec3 {
+        const cfg = self.cfg;
+        const half: f32 = if (self.inj_phase < std.math.pi) 1.0 else -1.0;
+
+        if (half != self.sq_sign) {
+            if (self.sq_valid) {
+                // Both halves referred to +V, so the common part drops out.
+                const d = vec2{
+                    self.sq_sign * (i_dq[0] - self.sq_end[0]),
+                    self.sq_sign * (i_dq[1] - self.sq_end[1]),
+                };
+                self.demod_d = d[0];
+                self.demod_q = d[1];
+                self.mag = @sqrt(d[0] * d[0] + d[1] * d[1]);
+                const tracked = self.mag >= cfg.min_mag;
+                self.err = if (tracked)
+                    std.math.clamp(cfg.saliency_sign * std.math.atan2(d[1], d[0]) * (2.0 / std.math.pi), -1.0, 1.0)
+                else
+                    0.0;
+                if (tracked) {
+                    // One update per half period, not per sample.
+                    const dt_half = 1.0 / (2.0 * cfg.inject_hz);
+                    self.integral = std.math.clamp(
+                        self.integral + cfg.pll_ki * self.err * dt_half,
+                        -cfg.max_omega,
+                        cfg.max_omega,
+                    );
+                    self.omega = std.math.clamp(cfg.pll_kp * self.err + self.integral, -cfg.max_omega, cfg.max_omega);
+                    self.theta = wrapTau(self.theta + self.omega * dt_half);
+                } else {
+                    self.integral = 0.0;
+                    self.omega = 0.0;
+                }
+            }
+            self.sq_end = i_dq;
+            self.sq_sign = half;
+            self.sq_valid = true;
+            const th = sinCos(self.theta);
+            return inv_clarke(invParkST(.{ cfg.inject_volts * half, 0.0 }, th.s, th.c));
+        }
+
+        return inv_clarke(invParkST(.{ cfg.inject_volts * half, 0.0 }, st, ct));
     }
 };
 
@@ -570,6 +648,42 @@ test "a knee biases the angle even when the carrier climbs over it" {
         var obs = Observer.init(.{ .inject_volts = 3.0 });
         const s = run(&obs, &motor, 12_000, 4_000);
         try std.testing.expect(obs.mag > 0.3);
+        try std.testing.expect(s.rms_err > 0.15);
+    }
+}
+
+test "a square carrier is exact on a clean bridge" {
+    for ([_]f32{ 1.0, 1.5, 2.5 }) |volts| {
+        var motor = Motor{ .theta = 0.9 };
+        var obs = Observer.init(.{ .injection = .square, .inject_hz = 1000.0, .inject_volts = volts });
+        const s = run(&obs, &motor, 16_000, 8_000);
+        try std.testing.expect(s.max_err < 0.02);
+        try std.testing.expect(obs.mag > 1e-3);
+    }
+}
+
+test "a square carrier cannot repair a per phase threshold" {
+    // This is the measurement that decided against the square carrier as a cure
+    // for this bench's bridge. The knee here is not dead time, it is a
+    // conduction threshold in series with every phase.
+    //
+    // A vector of V puts V on one phase and V/2 on the other two. Below twice
+    // the knee those two do not conduct, the vector has no return path, and
+    // there is nothing to demodulate at all.
+    {
+        var motor = Motor{ .theta = 0.9, .knee = 1.2 };
+        var obs = Observer.init(.{ .injection = .square, .inject_hz = 1000.0, .inject_volts = 1.5 });
+        _ = run(&obs, &motor, 16_000, 2_000);
+        try std.testing.expect(obs.mag < 1e-4);
+    }
+    // Above twice the knee the carrier runs, and the threshold still bends the
+    // vector: thirteen degrees of bias, the same the sine showed. Changing the
+    // shape of the carrier does not remove a series threshold; removing it does.
+    {
+        var motor = Motor{ .theta = 0.9, .knee = 1.2 };
+        var obs = Observer.init(.{ .injection = .square, .inject_hz = 1000.0, .inject_volts = 2.5 });
+        const s = run(&obs, &motor, 16_000, 8_000);
+        try std.testing.expect(obs.mag > 1.0);
         try std.testing.expect(s.rms_err > 0.15);
     }
 }

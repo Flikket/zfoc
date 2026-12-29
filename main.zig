@@ -70,6 +70,7 @@ const shunt_ohm: f32 = 0.0005; // 0.5 mOhm
 
 fn observer_config(sample_hz: f32) hfi.Config {
     return .{
+    .injection = if (build_options.square) .square else .sine,
     .sample_hz = sample_hz,
     .inject_hz = 1_000.0,
     // 0.5 V at 1 kHz into ~120 uH is ~0.7 A of HF current. Raise it if `hf`
@@ -2006,7 +2007,7 @@ fn send_banner() void {
     uart.blast(uart.USART2, std.fmt.bufPrint(&buf,
         \\=== zfoc HFI bring-up ===
         \\pwm arr {d} @ {d} Hz, vdc {d} V, current {d} x {d} uOhm = {d} mA/count
-        \\inject {d} mV (vector) @ {d} Hz, demod lpf {d} Hz, pll {d}/{d}
+        \\inject {d} mV (vector) @ {d} Hz {s}, demod lpf {d} Hz, pll {d}/{d}
         \\adc offsets: driver off {d}/{d}, driver on {d}/{d} counts
         \\drv8301: sr1={X} sr2={X}
         \\
@@ -2019,6 +2020,10 @@ fn send_banner() void {
         @as(u32, @intFromFloat(1000.0 * adc_vref / adc_full_scale / (current_gain * shunt_ohm))),
         @as(u32, @intFromFloat(observer.cfg.inject_volts * 1000.0)),
         @as(u32, @intFromFloat(observer.cfg.inject_hz)),
+        switch (observer.cfg.injection) {
+            .square => "square",
+            .sine => "sine",
+        },
         @as(u32, @intFromFloat(observer.cfg.demod_lpf_hz)),
         @as(u32, @intFromFloat(observer.cfg.pll_kp)),
         @as(u32, @intFromFloat(observer.cfg.pll_ki)),
