@@ -94,6 +94,7 @@ const map_window: u32 = 5000;
 var map_last_seq: u32 = 0xFFFF_FFFF;
 /// Consecutive quarter second windows in which nothing at all locked.
 var no_lock_windows: u32 = 0;
+var fault_reported: u32 = 0;
 
 /// Repeat the boot banner every N telemetry frames (50 Hz * 12 s).
 const banner_period: u32 = 600;
@@ -151,6 +152,7 @@ const telemetry = struct {
     /// hand and read the two numbers against time.
     var lock_permille: u32 = 0;
     var map_mag_ma: u32 = 0;
+    var fault_held: u32 = 0;
     var map_err_milli: i32 = 0;
     var map_seq: u32 = 0;
     var demod_c: i32 = 0;
@@ -185,6 +187,9 @@ const isr_diag = struct {
     /// curve when the carriage is moved by hand.
     var map_mag: f32 = 0.0;
     var map_seq: u32 = 0;
+    /// Samples taken while nFAULT was low. Non-zero means the driver is in
+    /// protection and everything measured after that is meaningless.
+    var fault_held: u32 = 0;
     var acc_c: f32 = 0.0;
     var acc_s: f32 = 0.0;
     var acc_n: u32 = 0;
@@ -540,6 +545,12 @@ pub fn main() !void {
             const me = @atomicLoad(i32, &telemetry.map_err_milli, .monotonic);
             const at2 = @atomicLoad(u32, &telemetry.angle_deg10, .monotonic) % 3600;
             const car = @atomicLoad(u32, &telemetry.map_mag_ma, .monotonic);
+            const fh = @atomicLoad(u32, &telemetry.fault_held, .monotonic);
+            if (fh > 0 and fault_reported == 0) {
+                fault_reported = 1;
+                log_line("[fault] nFAULT went low: the driver shut its outputs down. Bridge parked, injection stopped.\r\n", .{});
+                log_line("[fault] sr1 is unreadable (SPI DEAD), so the cause is not in the log: overcurrent, overtemperature or undervoltage. Power cycle and watch nf: - if it comes back 1 the board survived.\r\n", .{});
+            }
             log_line("[map] locked {d}.{d}% of 250 ms, mean err {d}, pos {d}.{d}, strength {d} mA\r\n", .{
                 lp / 10, lp % 10, me, at2 / 10, at2 % 10, car,
             });
@@ -582,6 +593,19 @@ pub fn tim1cc_handler() void {
 
     isr_ticks +%= 1;
     isr_diag.nfault = if (mem_ld(gpiod_idr) & gpiod_nfault != 0) 1 else 0;
+
+    // nFAULT low means the driver has shut its outputs down: overcurrent,
+    // overtemperature, undervoltage. Driving a carrier into it keeps the fault
+    // latched, heats whatever is left and, with the amplifiers railed (a faulted
+    // DRV pulls its shunt amplifier outputs to the rails, seen as raw 511 where
+    // 2048 is zero current), it feeds the observer nonsense as if it were a
+    // measurement. Park the bridge and stop pretending to estimate.
+    if (isr_diag.nfault == 0) {
+        set_duty(.{ 0.5, 0.5, 0.5 });
+        isr_diag.fault_held +%= 1;
+        if (isr_ticks % telemetry_div == 0) publish_telemetry();
+        return;
+    }
 
     // Never block in here: a dead ADC (wrong trigger, clock, ...) must not
     // freeze the firmware, otherwise nothing at all reaches the UART.
@@ -667,6 +691,7 @@ fn publish_telemetry() void {
     if (isr_diag.acc_n >= 32) {
         const k = 2.0 / @as(f32, @floatFromInt(isr_diag.acc_n));
         @atomicStore(u32, &telemetry.overruns, isr_diag.overruns, .monotonic);
+        @atomicStore(u32, &telemetry.fault_held, isr_diag.fault_held, .monotonic);
         @atomicStore(i32, &telemetry.demod_c, milli(count_to_amps(k * isr_diag.acc_c)), .monotonic);
         @atomicStore(i32, &telemetry.demod_s, milli(count_to_amps(k * isr_diag.acc_s)), .monotonic);
     } else {
