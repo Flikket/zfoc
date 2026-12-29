@@ -65,11 +65,11 @@ const vdc: f32 = build_options.vdc;
 /// Current sense chain: i = (adc_volts - offset) / (gain * shunt).
 const adc_vref: f32 = 3.3;
 const adc_full_scale: f32 = 4096.0;
-// The DRV8301 is never configured over SPI on this board (the status register
-// cannot be read back), so its amplifier gain is the reset value, 10 - not the
-// 40 the old line assumed. Every current read was therefore four times too
-// small, which is where the plausible-looking 0.83 ohm winding came from.
-const current_gain: f32 = 10.0;
+// DRV8301 amplifier gain. This is written to control register 2 at boot (the
+// writes used to be discarded along with the reads), so the number here and the
+// number in the chip agree - which they did not while the gain was left at the
+// reset value of 10 and everything was scaled for 40.
+const current_gain: f32 = 40.0;
 const shunt_ohm: f32 = 0.0005; // 0.5 mOhm, ODrive v3.5 and later
 /// Bus divider on the 24 V board: 11:1.
 const vbus_divider: f32 = 11.0;
@@ -244,6 +244,8 @@ const info = struct {
     var calib_pre: ?[2]u16 = null;
     var calib_post: [2]u16 = .{ 0, 0 };
     var drv_sr1: u16 = 0;
+    var drv_cr1: u16 = 0;
+    var drv_cr2: u16 = 0;
     var drv_sr2: u16 = 0;
     var sweep: ?SweepPoint = null;
     /// VREFINT read before the gate driver is enabled - the same read after it
@@ -404,13 +406,28 @@ pub fn main() !void {
 
     // --- DRV8301: enable + configure (SPI3) --------------------------------
     log_line("[boot] step 5/7: drv8301 enable + spi ...\r\n", .{});
+    // The enable pin also gates the SPI interface, not only the output stages,
+    // so pulse it low and give the chip its t_spi_ready before talking to it.
+    cm.GPIOB.ODR.ODR12 = 0;
+    clocks.delay_us(40);
     cm.GPIOB.ODR.ODR12 = 1;
     clocks.delay_ms(10);
-    info.drv_sr1 = drv8301_cmd.transmit(0b1_0000_00000000001) orelse 0xDEAD; // status register 1
-    info.drv_sr2 = drv8301_cmd.transmit(0b1_0001_00000000010) orelse 0xDEAD; // status register 2
-    _ = drv8301_cmd.transmit(0b0_0010_00101111010); // control register 1
-    _ = drv8301_cmd.transmit(0b0_0011_00000001000); // control register 2
-    log_line("[boot] drv8301 sr1={X} sr2={X} (DEAD = spi timeout)\r\n", .{ info.drv_sr1, info.drv_sr2 });
+
+    info.drv_sr1 = drv8301_cmd.read(0x0) orelse 0xDEAD; // status register 1
+    info.drv_sr2 = drv8301_cmd.read(0x1) orelse 0xDEAD; // status register 2
+
+    // Configuration as the reference firmware writes it: overcurrent at about
+    // 150 A, latch on fault, 6x PWM, gate drive 1.7 A; and gain 40 V/V, which
+    // is the setting that makes a 0.5 mOhm shunt read +/-75 A. Gain 40 is what
+    // this firmware assumes in adc_to_amps, and until now nothing ever wrote it.
+    // The first write is ignored often enough that the reference sends it five
+    // times; do the same rather than wonder later why the gain did not take.
+    for (0..5) |_| _ = drv8301_cmd.write(0x2, 0x0550); // control register 1
+    _ = drv8301_cmd.write(0x3, 0x0008); // control register 2, gain 40
+    clocks.delay_us(100);
+    info.drv_cr1 = drv8301_cmd.read(0x2) orelse 0xDEAD;
+    info.drv_cr2 = drv8301_cmd.read(0x3) orelse 0xDEAD;
+    log_line("[boot] drv8301 sr1={X} sr2={X} cr1={X} cr2={X} (DEAD = spi timeout, want cr1=550 cr2=8)\r\n", .{ info.drv_sr1, info.drv_sr2, info.drv_cr1, info.drv_cr2 });
 
     // The amplifiers only settle once the driver is on and the phases are
     // switching (they drive 50% duty, so there is no motor current), so the
@@ -1989,7 +2006,7 @@ fn probe_dc_cal_pin(volts: f32) void {
 /// current because the measurement is dead", on one line, right where the sweep
 /// gives up - so it cannot be missed when the log is copied by hand.
 fn sweep_report_hardware() void {
-    const sr1 = drv8301_cmd.transmit(0b1_0000_00000000001) orelse 0xDEAD;
+    const sr1 = drv8301_cmd.read(0x0) orelse 0xDEAD;
     const en_gate: u32 = if (mem_ld(gpiob_odr) & gpiob_engate != 0) 1 else 0;
     const nf: u32 = if (mem_ld(gpiod_idr) & gpiod_nfault != 0) 1 else 0;
     const pre = info.calib_pre orelse .{ 0, 0 };
@@ -2247,8 +2264,8 @@ fn send_state() void {
 /// and the rest of the word is zero, which must not be mistaken for "healthy".
 fn send_driver_state() void {
     var buf: [256]u8 = undefined;
-    const sr1 = drv8301_cmd.transmit(0b1_0000_00000000001) orelse 0xDEAD;
-    const sr2 = drv8301_cmd.transmit(0b1_0001_00000000010) orelse 0xDEAD;
+    const sr1 = drv8301_cmd.read(0x0) orelse 0xDEAD;
+    const sr2 = drv8301_cmd.read(0x1) orelse 0xDEAD;
     const nf: u32 = if (mem_ld(gpiod_idr) & gpiod_nfault != 0) 1 else 0;
 
     uart.blast(uart.USART2, std.fmt.bufPrint(&buf,
@@ -2322,14 +2339,30 @@ const drv8301_cmd = packed struct(u16) {
     addr: u4 = 0,
     data: u11 = 0,
 
-    fn transmit(frame: u16) ?u16 {
+    /// A write: one frame, the response is ignored (the DRV answers a frame
+    /// late, so the response to a write is the previous operation's).
+    fn write(addr: u4, data: u11) ?u16 {
         cm.GPIOC.BSRR.BR13 = 1; // nSCS low
-        _ = spi_transmit(frame);
+        const r = spi_transmit((@as(u16, addr) << 11) | data);
         cm.GPIOC.BSRR.BS13 = 1; // nSCS high
-        cm.GPIOC.BSRR.BR13 = 1; // nSCS low
-        const x = spi_transmit(0xFFFF);
-        cm.GPIOC.BSRR.BS13 = 1; // nSCS high
-        return x;
+        return r;
+    }
+
+    /// A read: the command twice, and the answer is in the *second* response.
+    /// The DRV8301 shifts out the result one frame after the command, and the
+    /// old code sent 0xFFFF - which is a write to address 31 - as that second
+    /// frame and read its answer. It got a clean zero, which was then called a
+    /// dead SPI. The board's reference driver re-sends the command for the same
+    /// reason. The two frames are 1 us apart, as there.
+    fn read(addr: u4) ?u16 {
+        const cmd: u16 = 0x8000 | (@as(u16, addr) << 11);
+        cm.GPIOC.BSRR.BR13 = 1;
+        _ = spi_transmit(cmd);
+        cm.GPIOC.BSRR.BS13 = 1;
+        cm.GPIOC.BSRR.BR13 = 1;
+        const r = spi_transmit(cmd);
+        cm.GPIOC.BSRR.BS13 = 1;
+        return r;
     }
 };
 
