@@ -518,48 +518,6 @@ pub const Prober = struct {
         const d_ib = self.s_ib[1] - self.s_ib[0];
         self.inv_a_b = if (dv_ib > 0.1 and d_ib > 0.0) 2.0 * d_ib / dv_ib else 0.0;
 
-        // Repair the axis that disagrees with the other two by more than 2x.
-        //
-        // Two late changes made the numbers comparable and they disagree in one
-        // place: B and C read 139 to 146 and 133 to 141 across the whole stroke,
-        // while A reads 46 to 98 and swings with the carriage in a way neither of
-        // the others does. The sweep says the motor is asymmetric by 1.7x and in
-        // A's favour (1607 mA against 2816 at 2 V), which is not a factor of three,
-        // and A's amplitude is still half its neighbours' and near the knee. A
-        // number that swings twice about its neighbours cannot be telling us about
-        // the rotor: it sets p = inv[0] - c, and p is what the angle is made of.
-        //
-        // So an axis that deviates by more than 2x from the median is replaced by
-        // the mean of the two that agree, and flagged as why 5. If a real winding
-        // fault ever makes a factor of three, this will hide it - which is why the
-        // flag is printed and the raw values stay in the line.
-        {
-            var idx: [3]usize = .{ 0, 1, 2 };
-            for (0..2) |a| {
-                for (a + 1..3) |b| {
-                    const la = if (inv[idx[a]] > 0.0) 1.0 / inv[idx[a]] else 0.0;
-                    const lb = if (inv[idx[b]] > 0.0) 1.0 / inv[idx[b]] else 0.0;
-                    if (lb < la) {
-                        const t = idx[a];
-                        idx[a] = idx[b];
-                        idx[b] = t;
-                    }
-                }
-            }
-            const l_lo = if (inv[idx[0]] > 0.0) 1.0 / inv[idx[0]] else 0.0;
-            const l_mid = if (inv[idx[1]] > 0.0) 1.0 / inv[idx[1]] else 0.0;
-            const l_hi = if (inv[idx[2]] > 0.0) 1.0 / inv[idx[2]] else 0.0;
-            if (l_lo > 0.0 and l_hi > 0.0) {
-                if (l_hi > 2.0 * l_mid) {
-                    inv[idx[2]] = 2.0 / (l_lo + l_mid);
-                    why[idx[2]] = 5;
-                } else if (l_mid > 2.0 * l_lo) {
-                    inv[idx[0]] = 2.0 / (l_mid + l_hi);
-                    why[idx[0]] = 5;
-                }
-            }
-        }
-
         // The three axes have to describe the same winding. If one of them reads
         // twice the inductance of another, that is a contact or a wire, not a
         // rotor: a saliency is (L_hi - L_lo)/L_mean and cannot be a factor of six.
@@ -669,9 +627,14 @@ pub const Prober = struct {
         // the other two.
         const p_med = @max(@min(self.peak[0][1], self.peak[1][1]),
             @min(@max(self.peak[0][1], self.peak[1][1]), self.peak[2][1]));
+        // With hysteresis, and a margin: on the bench the median peak settles
+        // right at the target, so a plain comparison fired every single cycle,
+        // shrank all three amplitudes, and kept phase A pinned at the floor where
+        // its pulse is 450 mV and nothing about the winding can be measured. The
+        // loop was fighting its own aim.
         for (0..3) |k| {
             var v = want[k];
-            if (p_med > cfg.max_amp) v = @max(v * 0.85, 1.5);
+            if (p_med > cfg.max_amp * 1.3) v = @max(v * 0.85, 1.5);
             self.volts_lo[k] = v;
         }
     }
