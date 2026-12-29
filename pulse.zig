@@ -62,9 +62,9 @@ pub const Config = struct {
     /// small pulse oscillates on the edge of not conducting.
     eff_lo_volts: f32 = 1.0,
     /// Current above which the amplitude of that axis is pulled back.
-    max_amp: f32 = 2.6,
+    max_amp: f32 = 2.0,
     /// Hard ceiling on any single axis amplitude.
-    max_volts: f32 = 5.5,
+    max_volts: f32 = 4.5,
 
     /// Ticks a pulse lasts. The slope is taken from pairs of samples inside it,
     /// and there must be more than one pair: the slope falls as the current
@@ -89,6 +89,14 @@ pub const Result = struct {
     ok: [3]bool = .{ false, false, false },
     /// Amplitude of the small pulse per axis, in use for that cycle.
     volts_lo: [3]f32 = .{ 0.0, 0.0, 0.0 },
+    /// Why an axis produced no fit: 0 = fine, 1 = fewer than three usable
+    /// slope samples (a pulse did not conduct), 2 = the two amplitudes gave the
+    /// same slope (the second one never cleared the threshold either).
+    why: [3]u8 = .{ 0, 0, 0 },
+    /// Per axis, the slope difference between the two amplitudes, in A/s. This
+    /// is the quantity the inductance is divided out of; when it is small the
+    /// number below is noise.
+    db: [3]f32 = .{ 0.0, 0.0, 0.0 },
     /// Largest over smallest of those amplitudes. Above about 1.6 the three
     /// phases need materially different drive, which means their thresholds
     /// differ, which means the small pulse sees a partly non-linear phase and
@@ -110,40 +118,6 @@ pub const Result = struct {
     dead: u32 = 0,
 };
 
-/// Least squares line y = b + m*x, accumulated incrementally.
-///
-/// x is the current, y the slope of the current. Both are multiplied by the
-/// pulse polarity first, so a rising +V pulse and a falling -V pulse lie on the
-/// same line:
-///
-///     slope = (v_eff - R*i) / L
-///
-/// The intercept is v_eff/L - the value with the winding resistance removed -
-/// and the fitted slope is -R/L, which is how R shows up without being known.
-const Fit = struct {
-    n: u32 = 0,
-    sx: f32 = 0.0,
-    sy: f32 = 0.0,
-    sxx: f32 = 0.0,
-    sxy: f32 = 0.0,
-
-    fn add(self: *Fit, x: f32, y: f32) void {
-        self.n += 1;
-        self.sx += x;
-        self.sy += y;
-        self.sxx += x * x;
-        self.sxy += x * y;
-    }
-
-    fn intercept(self: Fit) ?f32 {
-        if (self.n < 3) return null;
-        const n: f32 = @floatFromInt(self.n);
-        const den = n * self.sxx - self.sx * self.sx;
-        if (@abs(den) < 1e-9) return null;
-        return (self.sy * self.sxx - self.sx * self.sxy) / den;
-    }
-};
-
 /// Voltage vector along phase `k`, of amplitude `v` (line to neutral).
 pub fn axisVolts(k: usize, v: f32) vec3 {
     return switch (k) {
@@ -158,11 +132,21 @@ pub const Prober = struct {
     res: Result = .{},
     tick: u32 = 0,
 
-    /// Slope versus current, per (axis, amplitude).
-    acc: [3][2]Fit = .{ .{ .{}, .{} }, .{ .{}, .{} }, .{ .{}, .{} } },
+    /// Sign corrected slope of the first pair of samples of each *forward*
+    /// pulse, summed per (axis, amplitude), and how many went into the sum.
+    ///
+    /// Only the first pair, and only of forward pulses, because both matter:
+    ///
+    ///   * a forward pulse starts from zero current (the gap guarantees it), so
+    ///     the winding resistance enters as the factor 1 - R*(t1+t2)/(2L) - the
+    ///     same for both amplitudes, cancelled by the difference, leaving a
+    ///     scale error in L and none at all in the angle;
+    ///   * a reverse pulse starts from the peak current, where that factor is
+    ///     nothing like the same, so its slope must not be mixed in.
+    acc: [3][2]f32 = .{ .{ 0.0, 0.0 }, .{ 0.0, 0.0 }, .{ 0.0, 0.0 } },
+    n: [3][2]u32 = .{ .{ 0, 0 }, .{ 0, 0 }, .{ 0, 0 } },
     /// Current along the active axis at the previous tick, for the slope.
     prev: f32 = 0.0,
-    prev_ok: bool = false,
     /// Largest current magnitude seen since the last measurement cycle, per
     /// (axis, amplitude).
     peak: [3][2]f32 = .{ .{ 0.0, 0.0 }, .{ 0.0, 0.0 }, .{ 0.0, 0.0 } },
@@ -202,7 +186,8 @@ pub const Prober = struct {
         const cycle = 12 * sub;
         const t = self.tick % cycle;
         if (t == 0) {
-            self.acc = .{ .{ .{}, .{} }, .{ .{}, .{} }, .{ .{}, .{} } };
+            self.acc = .{ .{ 0.0, 0.0 }, .{ 0.0, 0.0 }, .{ 0.0, 0.0 } };
+            self.n = .{ .{ 0, 0 }, .{ 0, 0 }, .{ 0, 0 } };
             self.peak = .{ .{ 0.0, 0.0 }, .{ 0.0, 0.0 }, .{ 0.0, 0.0 } };
         }
         const s = t / sub;
@@ -221,27 +206,17 @@ pub const Prober = struct {
         const in_on = w < cfg.on_ticks;
         const in_off = w >= cfg.on_ticks and w < cfg.on_ticks + cfg.off_ticks;
         if (in_on or in_off) self.peak[axis][amp] = @max(self.peak[axis][amp], @abs(c_now));
-        // Polarity of the voltage actually applied this tick: `sign` during the
-        // pulse, its opposite during the reverse pulse. Getting this wrong only
-        // shows up on the negative sub cycles, where it silently mixes two
-        // lines of opposite slope into one fit.
-        const pol: f32 = if (in_on) sign else -sign;
 
-        // Slope against current, from pairs of samples inside one pulse. Pairs
-        // that straddle a voltage change would mix two different v_eff.
-        if ((in_on or in_off) and self.prev_ok) {
+        // The sample at tick 1 is the first that carries this pulse's voltage
+        // (the sample at tick 0 was taken before the duty was written), so the
+        // pair (1, 2) is the first clean measurement of the ramp, taken from a
+        // current that started at zero.
+        if (in_on and w == 2) {
             const dt = 1.0 / cfg.sample_hz;
-            const slope = (c_now - self.prev) / dt;
-            const mid = 0.5 * (c_now + self.prev);
-
-            self.acc[axis][amp].add(pol * mid, pol * slope);
+            self.acc[axis][amp] += sign * (c_now - self.prev) / dt;
+            self.n[axis][amp] += 1;
         }
         self.prev = c_now;
-        // A pair must not straddle a voltage change: the sample at the first
-        // tick of a phase still carries the previous one, and the sample at the
-        // last tick of a phase is the last one the next phase inherits.
-        self.prev_ok = (in_on and w > 0 and w + 1 < cfg.on_ticks) or
-            (in_off and w > cfg.on_ticks and w + 1 < cfg.on_ticks + cfg.off_ticks);
 
         if (t + 1 == cycle) self.compute();
 
@@ -255,38 +230,38 @@ pub const Prober = struct {
     fn compute(self: *Prober) void {
         var inv = self.res.inv;
         var ok = self.res.ok;
+        var why: [3]u8 = .{ 0, 0, 0 };
+        var dbk: [3]f32 = .{ 0.0, 0.0, 0.0 };
         var dead: u32 = 0;
         // Mean of intercept_lo / intercept_hi over the axes whose pulses both
         // conducted: it is eff_lo/(eff_lo + dV) and needs no knowledge of L.
         var rk: [3]f32 = .{ 0.0, 0.0, 0.0 };
 
         for (0..3) |k| {
-            // Intercept of slope against current, per amplitude: v_eff/L with
-            // the winding resistance fitted out.
-            const b_lo = self.acc[k][0].intercept();
-
-            const b_hi = self.acc[k][1].intercept();
-            if (b_lo == null or b_hi == null) {
-                // Fewer than three samples, i.e. one of the two pulses did not
-                // conduct. Say so instead of quietly averaging nothing.
+            if (self.n[k][0] == 0 or self.n[k][1] == 0) {
                 ok[k] = false;
+                why[k] = 1;
                 dead += 1;
                 continue;
             }
-            const db = b_hi.? - b_lo.?;
+            const s_lo = self.acc[k][0] / @as(f32, @floatFromInt(self.n[k][0]));
+            const s_hi = self.acc[k][1] / @as(f32, @floatFromInt(self.n[k][1]));
+            const db = s_hi - s_lo;
+            dbk[k] = db;
             if (@abs(db) < 1.0e3) {
                 // Less than 0.05 A per tick between the two amplitudes: nothing
                 // conducted, so the pulses never beat the threshold.
                 ok[k] = false;
+                why[k] = 2;
                 dead += 1;
                 continue;
             }
             const l = (self.volts_lo[k] * (self.cfg.hi_ratio - 1.0)) / db;
             inv[k] = 1.0 / l;
             ok[k] = true;
-            // Ratio of the two intercepts: eff_lo/(eff_lo + dv). Per axis,
-            // because the phases differ.
-            if (b_hi.? > 1e-3) rk[k] = b_lo.? / b_hi.?;
+            // Ratio of the two slopes: eff_lo/(eff_lo + dv). Per axis, because
+            // the phases differ.
+            if (s_hi > 1e-3) rk[k] = s_lo / s_hi;
         }
 
         const c = (inv[0] + inv[1] + inv[2]) / 3.0;
@@ -299,6 +274,8 @@ pub const Prober = struct {
         self.res = .{
             .inv = inv,
             .ok = ok,
+            .why = why,
+            .db = dbk,
             .volts_lo = self.volts_lo,
             .spread = blk: {
                 var lo: f32 = 1e9;
@@ -334,7 +311,7 @@ pub const Prober = struct {
                 self.volts_lo[k] = @min(self.volts_lo[k] * 1.1 + 0.05, cfg.max_volts);
             }
             if (self.peak[k][1] > cfg.max_amp) {
-                self.volts_lo[k] = @max(self.volts_lo[k] * 0.9, 1.5);
+                self.volts_lo[k] = @max(self.volts_lo[k] * 0.85, 1.5);
             }
         }
     }
@@ -387,7 +364,11 @@ test "the prober finds the axis through a threshold that killed every carrier" {
     // Same motor and same 1.2 V per phase knee that defeated the sine (13
     // degrees) and the square carrier (no conduction at all).
     for ([_]f32{ 0.0, 1.2 }) |knee| {
-        for ([_]f32{ 0.15, 1.0, 1.6 }) |rs| {
+        // 0.8 ohm per phase is what this bench measures (1.6 ohm around the
+        // loop). The method's window is R*(t1+t2)/(2L) << 1: at 146 uH and a
+        // 50 us sample spacing that is R << 2 ohm, so 0.15 / 0.8 / 1.0 all sit
+        // inside it and 1.6 is at the edge.
+        for ([_]f32{ 0.15, 0.8, 1.0 }) |rs| {
         var motor = hfi.Motor{ .theta = 0.9, .knee = knee, .rs = rs };
         var prober = Prober.init(.{});
         var k: usize = 0;

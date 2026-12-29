@@ -581,7 +581,7 @@ pub fn main() !void {
                 }
                 const sal = finite(r.saliency, 0.0);
                 const sal10: u32 = @intFromFloat(sal * 10.0 + 0.5);
-                log_line("[ind] L A/B/C {d}/{d}/{d} uH, sal {d}.{d}%, axis {d}.{d} deg, pulses {d}/{d}/{d} mV, peak {d} mA, dead {d}/{d}\r\n", .{
+                log_line("[ind] L A/B/C {d}/{d}/{d} uH, sal {d}.{d}%, axis {d}.{d} deg, pulses {d}/{d}/{d} mV, peak {d} mA, why {d}/{d}/{d}, db {d}/{d}/{d}, dead {d}/{d}\r\n", .{
                     l_uh[0],
                     l_uh[1],
                     l_uh[2],
@@ -593,6 +593,12 @@ pub fn main() !void {
                     @as(u32, @intFromFloat(finite(r.volts_lo[1] * 1000.0, 0.0) + 0.5)),
                     @as(u32, @intFromFloat(finite(r.volts_lo[2] * 1000.0, 0.0) + 0.5)),
                     @as(u32, @intFromFloat(finite(r.peak_amp * 1000.0, 0.0) + 0.5)),
+                    r.why[0],
+                    r.why[1],
+                    r.why[2],
+                    @as(i32, @intFromFloat(finite(r.db[0], 0.0))),
+                    @as(i32, @intFromFloat(finite(r.db[1], 0.0))),
+                    @as(i32, @intFromFloat(finite(r.db[2], 0.0))),
                     r.dead,
                     r.cycles,
                 });
