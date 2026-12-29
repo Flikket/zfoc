@@ -768,3 +768,83 @@ test "a wound up integrator does not creep along when the carrier disappears" {
     try std.testing.expectEqual(held, obs.theta);
     try std.testing.expectEqual(@as(f32, 0.0), obs.err);
 }
+
+/// A bridge with a per phase conduction threshold cannot be driven with any
+/// shape of carrier: a vector of V puts V/2 on two of the three phases, and any
+/// angle worth measuring puts one of them near zero, where the threshold eats
+/// it. This is why the sine gave 13 degrees and the square carrier gave nothing.
+///
+/// What the threshold cannot survive is being *subtracted*. Take the current
+/// slope along one axis at two amplitudes: v_eff = V - vth, so
+///     slope(V1) - slope(V2) = (V1 - V2) / L
+/// with the threshold gone. Two axes give cos(2*theta) and therefore the axis;
+/// the direction needs the boot calibration or the previous position.
+fn slopeAlong(motor: *Motor, v: vec3, axis: u8, settle: usize, measure: usize, dt: f32) f32 {
+    var k: usize = 0;
+    while (k < settle) : (k += 1) motor.step(v, dt);
+    const c0 = axisCurrent(motor, axis);
+    k = 0;
+    while (k < measure) : (k += 1) motor.step(v, dt);
+    const c1 = axisCurrent(motor, axis);
+    return (c1 - c0) / (@as(f32, @floatFromInt(measure)) * dt);
+}
+
+fn axisCurrent(motor: *Motor, axis: u8) f32 {
+    const ia = motor.currents()[0];
+    const ib = motor.currents()[1];
+    return if (axis == 0) ia else (ia + 2.0 * ib) / @sqrt(3.0);
+}
+
+fn decay(motor: *Motor, dt: f32) void {
+    var k: usize = 0;
+    while (k < 800) : (k += 1) motor.step(.{ 0.0, 0.0, 0.0 }, dt);
+}
+
+test "two amplitude slopes cancel a per phase threshold" {
+    const dt = 1.0 / 40_000.0;
+    const theta: f32 = 0.9;
+    const sq3 = @sqrt(3.0) / 2.0;
+
+    // L along an axis, from the difference of the slopes at 3 V and 4 V. Both
+    // amplitudes keep the two "return" phases above a 1.2 V threshold (V/2 is
+    // 1.5 V and 2 V); below twice the knee there is no conduction and no method.
+    const Measure = struct {
+        fn la(m: *Motor) f32 {
+            decay(m, dt);
+            const lo = slopeAlong(m, .{ 3.0, -1.5, -1.5 }, 0, 1, 2, dt);
+            decay(m, dt);
+            const hi = slopeAlong(m, .{ 4.0, -2.0, -2.0 }, 0, 1, 2, dt);
+            return 1.0 / ((hi - lo) / 1.0);
+        }
+        fn lb(m: *Motor) f32 {
+            decay(m, dt);
+            const lo = slopeAlong(m, .{ 0.0, 3.0 * sq3, -3.0 * sq3 }, 1, 1, 2, dt);
+            decay(m, dt);
+            const hi = slopeAlong(m, .{ 0.0, 4.0 * sq3, -4.0 * sq3 }, 1, 1, 2, dt);
+            return 1.0 / ((hi - lo) / 1.0);
+        }
+    };
+
+    var clean = Motor{ .theta = theta };
+    const la_clean = Measure.la(&clean);
+    const lb_clean = Measure.lb(&clean);
+    var knee = Motor{ .theta = theta, .knee = 1.2 };
+    const la_knee = Measure.la(&knee);
+    const lb_knee = Measure.lb(&knee);
+
+    std.debug.print("clean {d:.0}/{d:.0} uH knee {d:.0}/{d:.0} uH\n", .{ la_clean * 1e6, lb_clean * 1e6, la_knee * 1e6, lb_knee * 1e6 });
+
+    // The threshold changes the answer by nothing: that is the whole point.
+    try std.testing.expect(@abs(la_knee - la_clean) / la_clean < 0.02);
+    try std.testing.expect(@abs(lb_knee - lb_clean) / lb_clean < 0.02);
+
+    // And the axis comes out of two inductances: cos(2*theta) is proportional to
+    // (1/La - 1/Lb) and the constant of proportionality is fixed by the motor.
+    const xa = 1.0 / la_knee;
+    const xb = 1.0 / lb_knee;
+    const d_x = 1.0 / knee.ld - 1.0 / knee.lq;
+    const cos2 = (xa - xb) / d_x;
+    const est = 0.5 * std.math.acos(std.math.clamp(cos2, -1.0, 1.0));
+    std.debug.print("angle from inductances: {d:.3} rad, truth {d:.3}\n", .{ est, theta });
+    try std.testing.expect(@abs(est - theta) < 0.05);
+}
