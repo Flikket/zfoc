@@ -161,6 +161,17 @@ pub const Prober = struct {
     /// Steady vector instead of pulses, for the boot check.
     hold: bool = false,
     hold_volts: f32 = 3.0,
+    /// The other level of the hold: 0 for a unipolar square, -hold_volts for a
+    /// bipolar one.
+    hold_second: f32 = 0.0,
+    /// 0 holds one level, 1 alternates hold_volts and hold_second, 2 is the
+    /// same alternation with the sign of a pulse.
+    hold_mode: u8 = 0,
+    /// Ticks per level of the hold square.
+    hold_half: u8 = 4,
+    /// The last forty ticks of a hold, for the boot check.
+    hold_trace: [40]f32 = .{0.0} ** 40,
+    hold_n: u32 = 0,
     /// Current along the active axis at the previous tick, for the slope.
     prev: f32 = 0.0,
     /// The first sub cycle of the first cycle, one entry per tick: the current
@@ -212,6 +223,13 @@ pub const Prober = struct {
 
     /// Advance one tick. Returns the voltage vector to apply, given the currents
     /// measured now.
+    /// The last forty held ticks, oldest first.
+    pub fn snapshot(self: *const Prober) [40]f32 {
+        var out: [40]f32 = .{0.0} ** 40;
+        for (0..40) |k| out[k] = self.hold_trace[(self.hold_n + k) % 40];
+        return out;
+    }
+
     /// Called right after the duty is written, so the trace can pair what was
     /// asked of the timer with what came back from the shunt.
     pub fn note_duty(self: *Prober, ccr: u16) void {
@@ -226,12 +244,21 @@ pub const Prober = struct {
 
     pub fn step(self: *Prober, ia: f32, ib: f32) vec3 {
         const cfg = self.cfg;
-        // Boot check: hold one vector steady instead of pulsing. If current
-        // flows here but not during the pulses, conduction is fine and the
-        // problem is in how the pulses are switched; if it does not flow here
-        // either, then the interrupt path itself cannot drive the bridge, and
-        // no amount of work on the estimator will help.
-        if (self.hold) return axisVolts(0, self.hold_volts);
+        // Boot check: hold a vector instead of pulsing. A steady vector produces
+        // current; a pulsed one does not, with the same set_duty and the same
+        // axis, so the difference is temporal. These three modes separate the
+        // shape of the switching from its rate.
+        if (self.hold) {
+            var v = self.hold_volts;
+            if (self.hold_mode != 0) {
+                const half: u32 = @max(self.hold_half, 1);
+                v = if ((self.tick / half) % 2 == 0) self.hold_volts else self.hold_second;
+            }
+            self.hold_trace[self.hold_n % self.hold_trace.len] = axisCurrent(0, ia, ib);
+            self.hold_n +%= 1;
+            self.tick +%= 1;
+            return axisVolts(0, v);
+        }
         const sub = self.subTicks();
         const cycle = 12 * sub;
         const t = self.tick % cycle;

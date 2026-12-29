@@ -514,6 +514,21 @@ pub fn main() !void {
                 milli(adc_to_amps(@intCast(rb), current_offset_v[1])),
             });
         }
+        // Same 2 V, three shapes. A square with one edge per period against a
+        // square with an edge every four ticks tells whether the bridge stops
+        // conducting because the voltage changes, and how fast it may change.
+        prober.hold_volts = 2.0;
+        prober.hold_mode = 1;
+        prober.hold_second = 0.0;
+        clocks.delay_ms(20);
+        dump_hold(prober.snapshot(), "2 V unipolar, 4 ticks on, 4 off");
+        prober.hold_mode = 2;
+        prober.hold_second = -2.0;
+        clocks.delay_ms(20);
+        dump_hold(prober.snapshot(), "2 V bipolar, 4 ticks each way");
+        prober.hold_mode = 0;
+        clocks.delay_ms(20);
+        dump_hold(prober.snapshot(), "2 V steady");
         prober.hold = false;
         set_duty(.{ 0.5, 0.5, 0.5 });
         clocks.delay_ms(40);
@@ -885,6 +900,17 @@ fn milli(x: f32) i32 {
 fn milli_pp(lo: f32, hi: f32) u32 {
     const pp = (finite(hi, 0.0) - finite(lo, 0.0)) * 1000.0;
     return if (pp <= 0.0) 0 else @intFromFloat(pp + 0.5);
+}
+
+fn dump_hold(tr: [40]f32, label: []const u8) void {
+    log_line("[static] {s}:\r\n", .{label});
+    var k: usize = 0;
+    while (k + 10 <= tr.len) : (k += 10) {
+        log_line("[static]   {d} {d} {d} {d} {d} {d} {d} {d} {d} {d}\r\n", .{
+            milli(tr[k]),     milli(tr[k + 1]), milli(tr[k + 2]), milli(tr[k + 3]), milli(tr[k + 4]),
+            milli(tr[k + 5]), milli(tr[k + 6]), milli(tr[k + 7]), milli(tr[k + 8]), milli(tr[k + 9]),
+        });
+    }
 }
 
 fn adc_to_amps(count: u16, offset_v: f32) f32 {
