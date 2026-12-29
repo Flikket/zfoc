@@ -421,8 +421,8 @@ pub fn main() !void {
         const c = prober.cfg;
         log_line("[boot] STANDSTILL PROBER: no carrier. Pulses along three phase axes, {d} ticks each, amplitudes adapted around {d}/{d} mV.\r\n", .{
             c.on_ticks,
-            @as(u32, @intFromFloat(prober.voltsLo() * 1000.0 + 0.5)),
-            @as(u32, @intFromFloat(prober.voltsHi() * 1000.0 + 0.5)),
+            @as(u32, @intFromFloat(prober.voltsLo(0) * 1000.0 + 0.5)),
+            @as(u32, @intFromFloat(prober.voltsHi(0) * 1000.0 + 0.5)),
         });
         log_line("[boot] The bridge's threshold is a constant, so it cancels in the difference of two slopes: this is the first method here that it does not spoil.\r\n", .{});
         log_line("[boot] Move the carriage slowly through the stroke and watch the axis column in the [ind] lines.\r\n", .{});
@@ -581,7 +581,7 @@ pub fn main() !void {
                 }
                 const sal = finite(r.saliency, 0.0);
                 const sal10: u32 = @intFromFloat(sal * 10.0 + 0.5);
-                log_line("[ind] L A/B/C {d}/{d}/{d} uH, sal {d}.{d}%, axis {d}.{d} deg, pulses {d}/{d} mV, peak {d} mA, dead {d}/{d}\r\n", .{
+                log_line("[ind] L A/B/C {d}/{d}/{d} uH, sal {d}.{d}%, axis {d}.{d} deg, pulses {d}/{d}/{d} mV, peak {d} mA, dead {d}/{d}\r\n", .{
                     l_uh[0],
                     l_uh[1],
                     l_uh[2],
@@ -589,14 +589,18 @@ pub fn main() !void {
                     sal10 % 10,
                     at2 / 10,
                     at2 % 10,
-                    @as(u32, @intFromFloat(finite(r.volts_lo * 1000.0, 0.0) + 0.5)),
-                    @as(u32, @intFromFloat(finite(r.volts_hi * 1000.0, 0.0) + 0.5)),
+                    @as(u32, @intFromFloat(finite(r.volts_lo[0] * 1000.0, 0.0) + 0.5)),
+                    @as(u32, @intFromFloat(finite(r.volts_lo[1] * 1000.0, 0.0) + 0.5)),
+                    @as(u32, @intFromFloat(finite(r.volts_lo[2] * 1000.0, 0.0) + 0.5)),
                     @as(u32, @intFromFloat(finite(r.peak_amp * 1000.0, 0.0) + 0.5)),
                     r.dead,
                     r.cycles,
                 });
-                if (r.cycles > 20 and (r.cycles % 200) < 2 and !r.ok[0] and !r.ok[1] and !r.ok[2]) {
-                    log_line("[ind] no axis conducted at {d} mV: the threshold is above that\r\n", .{@as(u32, @intFromFloat(prober.voltsHi() * 1000.0 + 0.5))});
+                if (r.cycles > 20 and (r.cycles % 200) < 2 and r.spread > 1.6) {
+                    const s10: u32 = @intFromFloat(finite(r.spread * 10.0, 10.0) + 0.5);
+                    log_line("[ind] the three phases need {d}.{d}x different drive: their thresholds are not equal, so the angle is coarse until that is fixed by hand.\r\n", .{ s10 / 10, s10 % 10 });
+                } else if (r.cycles > 20 and (r.cycles % 200) < 2 and !r.ok[0] and !r.ok[1] and !r.ok[2]) {
+                    log_line("[ind] no axis conducted at {d} mV: the threshold is above that\r\n", .{@as(u32, @intFromFloat(prober.voltsHi(0) * 1000.0 + 0.5))});
                 } else if (r.cycles > 20 and (r.cycles % 200) < 2 and (!r.ok[0] or !r.ok[1] or !r.ok[2])) {
                     log_line("[ind] one axis does not conduct while the others do: that phase has a higher threshold than the rest, and it is not the pulses, it is the connection.\r\n", .{});
                 }

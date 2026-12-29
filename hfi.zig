@@ -479,6 +479,10 @@ pub const Motor = struct {
     /// Dead zone of the bridge: nothing conducts until the phase voltage beats
     /// it. Measured on the real board as 1.2 to 2.3 V of knee in the I-V curve.
     knee: f32 = 0.0,
+    /// Threshold of phase A alone, when it differs from the others. The bench
+    /// board has exactly this: phase A's path starts at about 1.5 V, B and C at
+    /// about 1 V, so an amplitude that suits B puts nothing through A.
+    knee_a: f32 = 0.0,
     /// Per phase current gain, to model a leg that carries less than the
     /// others - a phase with a bad joint reads exactly like this.
     gain_a: f32 = 1.0,
@@ -499,8 +503,9 @@ pub const Motor = struct {
     }
 
     pub fn step(self: *Motor, v_abc_in: vec3, dt: f32) void {
+        const knee_phase_a = if (self.knee_a > 0.0) self.knee_a else self.knee;
         const v_abc: vec3 = .{
-            deadZone(v_abc_in[0], self.knee),
+            deadZone(v_abc_in[0], knee_phase_a),
             deadZone(v_abc_in[1], self.knee),
             deadZone(v_abc_in[2], self.knee),
         };

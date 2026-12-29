@@ -48,14 +48,12 @@ pub const Config = struct {
     /// How often `step` is called, i.e. the PWM frequency.
     sample_hz: f32 = 20_000.0,
 
-    /// Base amplitude of the small pulse, adapted every cycle so that the peak
-    /// current lands near `target_amp`. The large one is `hi_ratio` times it.
+    /// Starting amplitude of the small pulse. Each axis then adapts its own,
+    /// independently, and the large one is `hi_ratio` times it.
     ///
-    /// It has to be adapted rather than fixed because the knee is not known to
-    /// a factor of two: at 1.2 V of knee, 3.6 V leaves 2.4 V across the winding
-    /// and the current is right; at 2.3 V of knee the same 3.6 V leaves nothing
-    /// and the pulses stop conducting, while raising it blindly would put five
-    /// amps through a winding that only wanted two.
+    /// Per axis, not shared, because the phases are not equal on a real bridge:
+    /// on this bench phase A has a threshold near 1.5 V while B and C conduct
+    /// from 1 V, and one amplitude that satisfies A puts five amps through B.
     volts_lo: f32 = 3.6,
     hi_ratio: f32 = 1.3,
     /// Effective voltage to aim for during the *small* pulse, i.e. what is left
@@ -63,9 +61,9 @@ pub const Config = struct {
     /// low resistance the current target is reached just below the knee, and the
     /// small pulse oscillates on the edge of not conducting.
     eff_lo_volts: f32 = 1.0,
-    /// Current above which the amplitudes are pulled back regardless.
+    /// Current above which the amplitude of that axis is pulled back.
     max_amp: f32 = 2.6,
-    /// Hard ceiling on the low amplitude, whatever the adaptation wants.
+    /// Hard ceiling on any single axis amplitude.
     max_volts: f32 = 5.5,
 
     /// Ticks a pulse lasts. The slope is taken from pairs of samples inside it,
@@ -89,9 +87,14 @@ pub const Result = struct {
     inv: [3]f32 = .{ 0.0, 0.0, 0.0 },
     /// True if that axis produced a usable fit in the last cycle.
     ok: [3]bool = .{ false, false, false },
-    /// Amplitudes in use for that cycle.
-    volts_lo: f32 = 0.0,
-    volts_hi: f32 = 0.0,
+    /// Amplitude of the small pulse per axis, in use for that cycle.
+    volts_lo: [3]f32 = .{ 0.0, 0.0, 0.0 },
+    /// Largest over smallest of those amplitudes. Above about 1.6 the three
+    /// phases need materially different drive, which means their thresholds
+    /// differ, which means the small pulse sees a partly non-linear phase and
+    /// the angle is coarse at best. Reported so the log says it out loud instead
+    /// of leaving a wrong number sitting there.
+    spread: f32 = 1.0,
     /// Mean inductance seen along the three axes, in H.
     l_mean: f32 = 0.0,
     /// Modulation depth of 1/L with angle, in percent.
@@ -161,26 +164,24 @@ pub const Prober = struct {
     prev: f32 = 0.0,
     prev_ok: bool = false,
     /// Largest current magnitude seen since the last measurement cycle, per
-    /// amplitude (0 = small, 1 = large).
-    peak: [2]f32 = .{ 0.0, 0.0 },
-    /// Amplitudes in use, adapted between cycles.
-    volts_lo: f32 = 0.0,
-    volts_hi: f32 = 0.0,
+    /// (axis, amplitude).
+    peak: [3][2]f32 = .{ .{ 0.0, 0.0 }, .{ 0.0, 0.0 }, .{ 0.0, 0.0 } },
+    /// Amplitude of the small pulse, adapted per axis between cycles.
+    volts_lo: [3]f32 = .{ 0.0, 0.0, 0.0 },
 
     pub fn init(cfg: Config) Prober {
         return .{
             .cfg = cfg,
-            .volts_lo = cfg.volts_lo,
-            .volts_hi = cfg.volts_lo * cfg.hi_ratio,
+            .volts_lo = .{ cfg.volts_lo, cfg.volts_lo, cfg.volts_lo },
         };
     }
 
-    pub fn voltsLo(self: *const Prober) f32 {
-        return self.volts_lo;
+    pub fn voltsLo(self: *const Prober, axis: usize) f32 {
+        return self.volts_lo[axis];
     }
 
-    pub fn voltsHi(self: *const Prober) f32 {
-        return self.volts_hi;
+    pub fn voltsHi(self: *const Prober, axis: usize) f32 {
+        return self.volts_lo[axis] * self.cfg.hi_ratio;
     }
 
     fn subTicks(self: *const Prober) u32 {
@@ -202,7 +203,7 @@ pub const Prober = struct {
         const t = self.tick % cycle;
         if (t == 0) {
             self.acc = .{ .{ .{}, .{} }, .{ .{}, .{} }, .{ .{}, .{} } };
-            self.peak = .{ 0.0, 0.0 };
+            self.peak = .{ .{ 0.0, 0.0 }, .{ 0.0, 0.0 }, .{ 0.0, 0.0 } };
         }
         const s = t / sub;
         const w = t % sub;
@@ -211,7 +212,7 @@ pub const Prober = struct {
         const rest = s % 4;
         const sign: f32 = if (rest / 2 == 0) 1.0 else -1.0;
         const amp: usize = rest % 2;
-        const volts = if (amp == 0) self.volts_lo else self.volts_hi;
+        const volts = if (amp == 0) self.volts_lo[axis] else self.volts_lo[axis] * cfg.hi_ratio;
 
         // The phase axes are the phase currents themselves: the axis along
         // phase A is alpha, along B is ib, and along C is minus their sum.
@@ -219,7 +220,7 @@ pub const Prober = struct {
 
         const in_on = w < cfg.on_ticks;
         const in_off = w >= cfg.on_ticks and w < cfg.on_ticks + cfg.off_ticks;
-        if (in_on or in_off) self.peak[amp] = @max(self.peak[amp], @abs(c_now));
+        if (in_on or in_off) self.peak[axis][amp] = @max(self.peak[axis][amp], @abs(c_now));
         // Polarity of the voltage actually applied this tick: `sign` during the
         // pulse, its opposite during the reverse pulse. Getting this wrong only
         // shows up on the negative sub cycles, where it silently mixes two
@@ -257,7 +258,7 @@ pub const Prober = struct {
         var dead: u32 = 0;
         // Mean of intercept_lo / intercept_hi over the axes whose pulses both
         // conducted: it is eff_lo/(eff_lo + dV) and needs no knowledge of L.
-        var r_worst: f32 = 1.0;
+        var rk: [3]f32 = .{ 0.0, 0.0, 0.0 };
 
         for (0..3) |k| {
             // Intercept of slope against current, per amplitude: v_eff/L with
@@ -280,16 +281,12 @@ pub const Prober = struct {
                 dead += 1;
                 continue;
             }
-            const l = (self.volts_hi - self.volts_lo) / db;
+            const l = (self.volts_lo[k] * (self.cfg.hi_ratio - 1.0)) / db;
             inv[k] = 1.0 / l;
             ok[k] = true;
-            if (b_hi.? > 1e-3) {
-                // The axis with the smallest ratio is the one whose pulse is
-                // closest to the threshold. Adapting on the mean lets that axis
-                // starve while the other two are comfortable, which is exactly
-                // what a bridge with one high threshold phase does.
-                r_worst = @min(r_worst, b_lo.? / b_hi.?);
-            }
+            // Ratio of the two intercepts: eff_lo/(eff_lo + dv). Per axis,
+            // because the phases differ.
+            if (b_hi.? > 1e-3) rk[k] = b_lo.? / b_hi.?;
         }
 
         const c = (inv[0] + inv[1] + inv[2]) / 3.0;
@@ -303,31 +300,43 @@ pub const Prober = struct {
             .inv = inv,
             .ok = ok,
             .volts_lo = self.volts_lo,
-            .volts_hi = self.volts_hi,
+            .spread = blk: {
+                var lo: f32 = 1e9;
+                var hi: f32 = 0.0;
+                for (self.volts_lo) |v| {
+                    lo = @min(lo, v);
+                    hi = @max(hi, v);
+                }
+                break :blk if (lo > 1e-3) hi / lo else 1.0;
+            },
             .l_mean = if (c > 0.0) 1.0 / c else 0.0,
             .saliency = if (c > 0.0) 100.0 * depth / c else 0.0,
             .axis = axis,
             .cycles = self.res.cycles + 1,
             .dead = self.res.dead + @as(u32, if (dead > 0) 1 else 0),
-            .peak_amp = self.peak[0],
+            .peak_amp = self.peak[0][0],
         };
 
         // Adapt the amplitudes for the next cycle. The knee eats part of the
         // pulse and the winding resistance the rest, and neither is known to a
         // factor of two, so aim at a current instead of at a voltage.
         const cfg = self.cfg;
-        const dv = self.volts_hi - self.volts_lo;
-        if (r_worst < 0.95) {
-            const r = r_worst;
-            const eff_lo = dv * r / (1.0 - r);
-            const adjust = std.math.clamp(cfg.eff_lo_volts - eff_lo, -0.4, 0.4);
-            self.volts_lo = std.math.clamp(self.volts_lo + adjust, 1.5, cfg.max_volts);
-        } else {
-            // Nothing conducted, or the two amplitudes came out the same: climb.
-            self.volts_lo = @min(self.volts_lo * 1.1 + 0.05, cfg.max_volts);
+        for (0..3) |k| {
+            const dv = self.volts_lo[k] * (cfg.hi_ratio - 1.0);
+            if (rk[k] > 0.0 and rk[k] < 0.95) {
+                // eff_lo follows from the ratio: r = eff_lo/(eff_lo + dv), so
+                // neither L nor the knee is needed to steer this.
+                const eff_lo = dv * rk[k] / (1.0 - rk[k]);
+                const adjust = std.math.clamp(cfg.eff_lo_volts - eff_lo, -0.4, 0.4);
+                self.volts_lo[k] = std.math.clamp(self.volts_lo[k] + adjust, 1.5, cfg.max_volts);
+            } else {
+                // No conduction, or the two amplitudes came out the same: climb.
+                self.volts_lo[k] = @min(self.volts_lo[k] * 1.1 + 0.05, cfg.max_volts);
+            }
+            if (self.peak[k][1] > cfg.max_amp) {
+                self.volts_lo[k] = @max(self.volts_lo[k] * 0.9, 1.5);
+            }
         }
-        if (self.peak[1] > cfg.max_amp) self.volts_lo = @max(self.volts_lo * 0.9, 1.5);
-        self.volts_hi = self.volts_lo * cfg.hi_ratio;
     }
 };
 
@@ -340,6 +349,39 @@ fn axisCurrent(k: usize, ia: f32, ib: f32) f32 {
 }
 
 const dt20k = 1.0 / 20_000.0;
+
+test "one phase with a higher threshold does not blind the other two" {
+    // The bench board: B and C conduct from about 1 V, phase A only from about
+    // 1.5 V, so a shared amplitude that suits B puts nothing through A. This is
+    // why the amplitudes are adapted per axis.
+    for ([_]f32{ 1.6, 2.0 }) |knee_a| {
+        var motor = hfi.Motor{ .theta = 0.9, .knee = 1.0, .knee_a = knee_a, .rs = 1.0 };
+        var prober = Prober.init(.{});
+        var guard: usize = 0;
+        while (prober.res.cycles < 300 and guard < 6_000_000) : (guard += 1) {
+            const ab = motor.currents();
+            const v = prober.step(ab[0], ab[1]);
+            motor.step(v, dt20k);
+        }
+        const r = prober.res;
+        var err = @abs(r.axis - 0.9);
+        if (err > std.math.pi / 2.0) err = std.math.pi - err;
+        std.debug.print("knee A {d:.1}: ok {}/{}/{} axis {d:.3} err {d:.3} pulses {d:.1}/{d:.1}/{d:.1}\n", .{
+            knee_a, r.ok[0], r.ok[1], r.ok[2], r.axis, err, r.volts_lo[0], r.volts_lo[1], r.volts_lo[2],
+        });
+        // Every axis must conduct, including the heavy one.
+        try std.testing.expect(r.ok[0] and r.ok[1] and r.ok[2]);
+        // The accuracy is worse than on an even bridge, and it is worth knowing
+        // why: every vector puts this phase at either V or V/2, so at V/2 its
+        // conduction is only just above threshold and not linear in the applied
+        // voltage. The threshold then cancels *almost* - a few degrees of angle
+        // survive. Enough to see which pole pitch the carriage is over, not
+        // enough to run a current loop on.
+        try std.testing.expect(err < 0.15);
+        // And the heavy axis must be given more volts than the others.
+        try std.testing.expect(r.volts_lo[0] > r.volts_lo[1] + 0.2);
+    }
+}
 
 test "the prober finds the axis through a threshold that killed every carrier" {
     // Same motor and same 1.2 V per phase knee that defeated the sine (13
