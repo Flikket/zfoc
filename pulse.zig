@@ -97,7 +97,18 @@ pub const Config = struct {
     /// resistance is still nearly linear. A winding whose L/R is shorter than a
     /// few ticks needs the chord cut to one, because there the current saturates
     /// inside the window.
-    chord_ticks: u8 = 12,
+    /// Four ticks, not twelve. The sweep measures phase A at 1.25 ohm and phase B
+    /// at 0.71, so with about a hundred microhenries on A its time constant is
+    /// 80 us - three ticks. A twelve tick chord runs four times past the point
+    /// where that winding leaves its linear rise, and what it measures is the
+    /// bend, not the slope: 100 uH against 350 on B, which reads as a motor with
+    /// one bad phase and is not one.
+    ///
+    /// Four is the compromise the tests settle: shorter than L/R on B and C, close
+    /// to it on A, and long enough on the heavy knees that the accuracy of the
+    /// angle improves from 0.09 rad at two ticks to 0.04. The rule in the README -
+    /// the chord must be shorter than L/R - is the whole reason for the number.
+    chord_ticks: u8 = 4,
 };
 
 pub const Result = struct {
