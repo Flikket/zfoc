@@ -79,7 +79,12 @@ pub const Config = struct {
     /// accumulates over the twelve sub cycles of a measurement. The gap lets it
     /// decay to nothing (L/R here is about 1.3 ms) so every pulse starts from
     /// the same place.
-    gap_ticks: u8 = 18,
+    /// Long, because every pulse now pushes the carriage one way: the three axis
+    /// vectors cancel only if the three axes get equal volt-seconds, and the
+    /// adaptation makes them unequal (about 7 against 14 kWh per cycle on the
+    /// bench). Until the pulses are balanced the residual is a slow push, so the
+    /// duty cycle is kept low - the gap is three times the pulse.
+    gap_ticks: u8 = 44,
     /// Longest span, in ticks, over which the rise is measured. A one tick pair
     /// is the honest slope, but on this motor it is 1.5 counts of rise against a
     /// 40 mA count - quantisation, not measurement. The chord runs over up to
