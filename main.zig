@@ -65,8 +65,17 @@ const vdc: f32 = build_options.vdc;
 /// Current sense chain: i = (adc_volts - offset) / (gain * shunt).
 const adc_vref: f32 = 3.3;
 const adc_full_scale: f32 = 4096.0;
-const current_gain: f32 = 40.0; // DRV8301 amplifier gain
-const shunt_ohm: f32 = 0.0005; // 0.5 mOhm
+// The DRV8301 is never configured over SPI on this board (the status register
+// cannot be read back), so its amplifier gain is the reset value, 10 - not the
+// 40 the old line assumed. Every current read was therefore four times too
+// small, which is where the plausible-looking 0.83 ohm winding came from.
+const current_gain: f32 = 10.0;
+const shunt_ohm: f32 = 0.0005; // 0.5 mOhm, ODrive v3.5 and later
+/// Bus divider on the 24 V board: 11:1.
+const vbus_divider: f32 = 11.0;
+/// Bus voltage measured this period, used for the modulation instead of a
+/// compile-time constant.
+var vdc_live: f32 = vdc;
 
 fn observer_config(sample_hz: f32) hfi.Config {
     return .{
@@ -174,6 +183,8 @@ const isr_diag = struct {
     var ib: f32 = 0.0;
     var raw_a: u16 = 0;
     var raw_b: u16 = 0;
+    var raw_c: u16 = 0;
+    var vbus: f32 = 0.0;
     var ccr_a: u16 = 0;
     var ccr_min: u16 = 0xFFFF;
     var ccr_max: u16 = 0;
@@ -308,6 +319,7 @@ pub fn main() !void {
     cm.RCC.APB2ENR.TIM1EN = 1;
     cm.RCC.APB2ENR.ADC1EN = 1;
     cm.RCC.APB2ENR.ADC2EN = 1;
+    cm.RCC.APB2ENR.ADC3EN = 1;
     log_line("[boot] step 1/7: clocks + uart done\r\n", .{});
 
     // ADC clock: the register map has no ADCPRE field, so set it raw.
@@ -339,13 +351,20 @@ pub fn main() !void {
     spi_init(cm.SPI3);
     log_line("[boot] step 2/7: drv8301 pins + spi3 init done\r\n", .{});
 
-    // Current sense inputs: PC0 -> ADC1 injected ch10, PC1 -> ADC2 injected ch11
+    // The analog inputs, wired the way this board's reference firmware wires
+    // them. This is an ODrive v3.6 design (ODESC v4.2), and its current sensing
+    // is not what the old lines here assumed: phase A has no shunt at all, PC0
+    // carries phase B and PC1 carries phase C, while the bus divider sits on
+    // PA6. Reading PC0 and PC1 as A and B put every axis one phase out of step
+    // with the pulse that had produced it.
+    cm.GPIOA.MODER.MODER6 = 0b11; // bus divider, PA6
+    adc1_init();
     cm.GPIOC.MODER.MODER0 = 0b11;
     cm.GPIOC.PUPDR.PUPDR0 = 0b00;
-    adc1_init();
+    adc2_init();
     cm.GPIOC.MODER.MODER1 = 0b11;
     cm.GPIOC.PUPDR.PUPDR1 = 0b00;
-    adc2_init();
+    adc3_init();
 
     // PWM outputs: TIM1 CH1/CH2/CH3 on PA8/PA9/PA10, CH1N..CH3N on PB13..PB15
     cm.GPIOA.MODER.MODER8 = 0b10;
@@ -500,13 +519,13 @@ pub fn main() !void {
         var n: u32 = 0;
         while (n < 8) : (n += 1) {
             clocks.delay_ms(40);
-            const ra = @atomicLoad(u32, &telemetry.raw_a, .monotonic);
-            const rb = @atomicLoad(u32, &telemetry.raw_b, .monotonic);
-            log_line("[static] ra {d} rb {d} -> ia {d} mA ib {d} mA, isr {d}, miss {d}\r\n", .{
-                ra,
-                rb,
-                milli(adc_to_amps(@intCast(ra), current_offset_v[0])),
-                milli(adc_to_amps(@intCast(rb), current_offset_v[1])),
+            const vb = isr_diag.vbus;
+            const vb10: u32 = @intFromFloat(finite(vb * 10.0, 0.0) + 0.5);
+            log_line("[static] vbus {d}.{d} V, ia {d} mA ib {d} mA, isr {d}, miss {d}\r\n", .{
+                vb10 / 10,
+                vb10 % 10,
+                milli(isr_diag.ia),
+                milli(isr_diag.ib),
                 isr_ticks,
                 isr_diag.adc_misses,
             });
@@ -520,13 +539,13 @@ pub fn main() !void {
         n = 0;
         while (n < 4) : (n += 1) {
             clocks.delay_ms(40);
-            const ra = @atomicLoad(u32, &telemetry.raw_a, .monotonic);
-            const rb = @atomicLoad(u32, &telemetry.raw_b, .monotonic);
-            log_line("[static] ra {d} rb {d} -> ia {d} mA ib {d} mA, isr {d}, miss {d}\r\n", .{
-                ra,
-                rb,
-                milli(adc_to_amps(@intCast(ra), current_offset_v[0])),
-                milli(adc_to_amps(@intCast(rb), current_offset_v[1])),
+            const vb = isr_diag.vbus;
+            const vb10: u32 = @intFromFloat(finite(vb * 10.0, 0.0) + 0.5);
+            log_line("[static] vbus {d}.{d} V, ia {d} mA ib {d} mA, isr {d}, miss {d}\r\n", .{
+                vb10 / 10,
+                vb10 % 10,
+                milli(isr_diag.ia),
+                milli(isr_diag.ib),
                 isr_ticks,
                 isr_diag.adc_misses,
             });
@@ -790,14 +809,30 @@ pub fn tim1cc_handler() void {
         if (isr_ticks % telemetry_div == 0) publish_telemetry();
         return;
     };
+    const raw_c = adc_read_fast(adc3_base) orelse {
+        isr_diag.adc_misses +%= 1;
+        if (isr_ticks % telemetry_div == 0) publish_telemetry();
+        return;
+    };
 
-    // measured phase currents (ADC1 -> A, ADC2 -> B)
+    // ADC1 is the bus divider, ADC2 is phase B, ADC3 is phase C. Phase A has no
+    // shunt on this board, so it is the negative sum of the other two - which is
+    // also what keeps the three axis currents the prober uses consistent with
+    // the pulse it applies.
     isr_diag.raw_a = raw_a;
     isr_diag.raw_b = raw_b;
-    const ia = adc_to_amps(raw_a, current_offset_v[0]);
-    const ib = adc_to_amps(raw_b, current_offset_v[1]);
+    isr_diag.raw_c = raw_c;
+    const ib = adc_to_amps(raw_b, current_offset_v[0]);
+    const ic_ = adc_to_amps(raw_c, current_offset_v[1]);
+    const ia = -(ib + ic_);
     isr_diag.ia = ia;
     isr_diag.ib = ib;
+    const vbus = @as(f32, @floatFromInt(raw_a)) * (adc_vref / adc_full_scale) * vbus_divider;
+    isr_diag.vbus = vbus;
+    // Only trust a bus reading inside the range this board works in; a divider
+    // that is not populated, or not yet at speed, would otherwise scale every
+    // voltage the modulation asks for.
+    if (vbus > 6.0 and vbus < 30.0) vdc_live = vbus;
     block.update(ia, ib);
 
     if (build_options.prober) {
@@ -805,7 +840,7 @@ pub fn tim1cc_handler() void {
         // voltage for the next tick; the current is measured here, so the pulse
         // exactly covers the ticks it was scheduled for.
         const v_abc = prober.step(ia, ib);
-        set_duty(hfi.svpwm(v_abc, vdc));
+        set_duty(hfi.svpwm(v_abc, vdc_live));
         // What the timer was actually left holding, so the trace can separate
         // "the bridge was never driven" from "it was driven and did not conduct".
         prober.note_duty(@truncate(@atomicLoad(u32, @as(*const volatile u32, @ptrFromInt(tim1_base + tim1_ccr1)), .monotonic)));
@@ -824,18 +859,18 @@ pub fn tim1cc_handler() void {
 
     // HFI observer: infer the rotor position, return the voltages to apply
     const v_abc = observer.step(ia, ib);
-    set_duty(hfi.svpwm(v_abc, vdc));
+    set_duty(hfi.svpwm(v_abc, vdc_live));
 
     // Independent check of the same data the observer just used: demodulate the
     // raw ADC counts against the phase that produced this PWM period. Same
     // maths as the boot sweep, so the two amplitudes are directly comparable.
     const sc = hfi.sinCos(observer.inj_phase);
-    const x = @as(f32, @floatFromInt(raw_a)) - current_offset_counts[0];
+    const x = @as(f32, @floatFromInt(raw_b)) - current_offset_counts[0];
     isr_diag.acc_c += x * sc.c;
     isr_diag.acc_s += x * sc.s;
     isr_diag.acc_n += 1;
-    isr_diag.raw_min = @min(isr_diag.raw_min, raw_a);
-    isr_diag.raw_max = @max(isr_diag.raw_max, raw_a);
+    isr_diag.raw_min = @min(isr_diag.raw_min, raw_b);
+    isr_diag.raw_max = @max(isr_diag.raw_max, raw_b);
 
     isr_diag.map_n += 1;
     const abs_err = @abs(observer.err);
@@ -1012,8 +1047,8 @@ fn calibrate_current_offsets() ?[2]u16 {
     const samples = 512;
     var sum: [2]u32 = .{ 0, 0 };
     for (0..samples) |_| {
-        const a = adc_read_timeout(adc1_base, 400_000) orelse return null;
-        const b = adc_read_timeout(adc2_base, 400_000) orelse return null;
+        const a = adc_read_timeout(adc2_base, 400_000) orelse return null;
+        const b = adc_read_timeout(adc3_base, 400_000) orelse return null;
         sum[0] += a;
         sum[1] += b;
     }
@@ -1046,6 +1081,7 @@ fn mem_st(addr: usize, value: u32) void {
 
 const adc1_base: usize = 0x40012000;
 const adc2_base: usize = 0x40012100;
+const adc3_base: usize = 0x40012200;
 const adc_sr: usize = 0x00;
 const adc_jdr1: usize = 0x3C;
 const adc_jeoc: u32 = 1 << 2;
@@ -2355,13 +2391,25 @@ fn adc1_init() void {
     adc.CR2.ALIGN = 0;
     adc.SMPR1.SMPx_x = 0b00000_001_001_001_001_001_001_001_001_001;
     adc.SMPR2.SMPx_x = 0b00000_001_001_001_001_001_001_001_001_001;
-    // JL is 0, so exactly one conversion runs - and which slot it takes is the
-    // thing this file already got wrong once, in adc_read_vrefint: writing JSQ4
-    // alone left the converted channel at its reset value of 0, which is PA0 on
-    // both converters. That is why ia and ib agreed to a count, why neither
-    // changed when the vector reversed, and why the pulses read zero: the shunts
-    // were never converted at all. Write both slots, JSQ1 and JSQ4.
-    mem_st(adc1_base + adc_jsqr, (@as(u32, 10) << 15) | 10);
+    // JL is 0: exactly one conversion runs, and which slot it takes is the thing
+    // this file already got wrong once (see adc_read_vrefint). Write both slots,
+    // JSQ1 and JSQ4, so it cannot matter.
+    // Channel 6 is PA6, the bus divider: 11:1 on the 24 V board.
+    mem_st(adc1_base + adc_jsqr, (@as(u32, 6) << 15) | 6);
+    adc.SR.* = @bitCast(@as(u32, 0));
+    adc.CR2.ADON = 1;
+}
+
+fn adc3_init() void {
+    const adc = cm.ADC3;
+    adc.CR1.RES = 0b00;
+    adc.CR2.JEXTEN = 0b01;
+    adc.CR2.JEXTSEL = 0b0001; // TIM1_TRGO, same trigger as the other two
+    adc.CR2.ALIGN = 0;
+    adc.SMPR1.SMPx_x = 0b00000_001_001_001_001_001_001_001_001_001;
+    adc.SMPR2.SMPx_x = 0b00000_001_001_001_001_001_001_001_001_001;
+    // Channel 11 is PC1, phase C current.
+    mem_st(adc3_base + adc_jsqr, (@as(u32, 11) << 15) | 11);
     adc.SR.* = @bitCast(@as(u32, 0));
     adc.CR2.ADON = 1;
 }
@@ -2374,8 +2422,8 @@ fn adc2_init() void {
     adc.CR2.ALIGN = 0;
     adc.SMPR1.SMPx_x = 0b00000_001_001_001_001_001_001_001_001_001;
     adc.SMPR2.SMPx_x = 0b00000_001_001_001_001_001_001_001_001_001;
-    // Channel 11, in both slots: see adc1_init.
-    mem_st(adc2_base + adc_jsqr, (@as(u32, 11) << 15) | 11);
+    // Channel 10 is PC0, phase B current. Both slots: see adc1_init.
+    mem_st(adc2_base + adc_jsqr, (@as(u32, 10) << 15) | 10);
     adc.SR.* = @bitCast(@as(u32, 0));
     adc.CR2.ADON = 1;
 }
