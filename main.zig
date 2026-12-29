@@ -721,6 +721,15 @@ pub fn main() !void {
                         milli(tr[k + 5]), milli(tr[k + 6]), milli(tr[k + 7]), milli(tr[k + 8]), milli(tr[k + 9]),
                     });
                 }
+                const tb = prober.trace_ib;
+                k = 0;
+                while (k + 10 <= tb.len) : (k += 10) {
+                    log_line("[pulse] ticks {d}-{d} ib: {d} {d} {d} {d} {d} {d} {d} {d} {d} {d}\r\n", .{
+                        k, k + 9,
+                        milli(tb[k]), milli(tb[k + 1]), milli(tb[k + 2]), milli(tb[k + 3]), milli(tb[k + 4]),
+                        milli(tb[k + 5]), milli(tb[k + 6]), milli(tb[k + 7]), milli(tb[k + 8]), milli(tb[k + 9]),
+                    });
+                }
                 const td = prober.trace_duty;
                 k = 0;
                 while (k + 10 <= td.len) : (k += 10) {
@@ -730,7 +739,8 @@ pub fn main() !void {
                         td[k + 5], td[k + 6], td[k + 7], td[k + 8], td[k + 9],
                     });
                 }
-                log_line("[pulse] axis B, low amplitude: {d} ticks of pulse, then the gap. mA on top, the compare register below.\r\n", .{prober.cfg.on_ticks});
+                log_line("[pulse] axis A, low amplitude: {d} ticks of pulse, then the gap. The first block is the sum (phase A), the second is phase B alone, then the compare register.\r\n", .{prober.cfg.on_ticks});
+                log_line("[pulse] the winding is symmetric, so on an A pulse phase B must be half the sum and of the opposite sign. If it is not, the two shunts are not being sampled at the same instant and the sum is an error, not a current.\r\n", .{});
             }
             if (build_options.prober) {
                 // Read as a whole structure: the handler rewrites it once per

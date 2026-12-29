@@ -204,13 +204,17 @@ pub const Prober = struct {
     /// the saliency came out above 100 percent, a number that cannot exist.
     s_slow: [3][2]f32 = .{ .{ 0.0, 0.0 }, .{ 0.0, 0.0 }, .{ 0.0, 0.0 } },
     slow_n: u32 = 0,
-    /// The first sub cycle of the first cycle, one entry per tick: the current
-    /// along phase A during a forward pulse, a reverse pulse and the gap. Written
-    /// once, for the whole sub cycle. This exists because the sampling window
-    /// cannot be guessed from the logs: the arithmetic is verified against the
-    /// model, so a slope of zero on the board means the samples are in the wrong
-    /// place, and guessing where they should be has cost a flash per guess.
+    /// The pulse of axis A, one entry per tick, written once every eighth cycle.
+    /// Axis A is the one without a shunt: its current is the negative sum of the
+    /// other two, so a fault in either amplifier shows up here doubled and shows
+    /// up nowhere else. The terminals measure equal with the power off, so the
+    /// winding is symmetric and the sum is where the sixfold error has to be.
     trace: [40]f32 = .{0.0} ** 40,
+    /// The same ticks, phase B alone. Printed next to the sum, because the sum
+    /// of two channels that are sampled a tick apart is wrong by the difference
+    /// of their ramps - invisible at rest, a factor of two or three during a
+    /// pulse, and it would look exactly like a low inductance on axis A.
+    trace_ib: [40]f32 = .{0.0} ** 40,
     /// The compare register that was actually in the timer on each of those
     /// same ticks. The current alone cannot say whether the bridge was not
     /// driven or whether it was driven and did not conduct.
@@ -375,9 +379,11 @@ pub const Prober = struct {
         // Sub cycle 4 is the first pulse of axis B. Axis A is the one that does
         // not conduct, so a trace of its pulse cannot show whether a working
         // pulse has the shape the estimator expects.
-        const first = self.subTicks() * 4;
+        // Axis A, from its first tick: the phase with no shunt of its own.
+        const first: u32 = 0;
         if (self.cycles_done % 8 == 0 and t >= first and t < first + self.trace.len) {
             self.trace[t - first] = c_now;
+            self.trace_ib[t - first] = ib;
             if (t + 1 == first + self.trace.len) {
                 self.trace_ready = true;
                 self.trace_gen +%= 1;
