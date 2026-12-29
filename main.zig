@@ -582,7 +582,7 @@ pub fn main() !void {
                     milli(tr[4]), milli(tr[5]), milli(tr[6]), milli(tr[7]),
                     milli(tr[8]),  milli(tr[9]), milli(tr[10]),
                 });
-                log_line("[pulse] forward pulse is ticks 0-3, reverse 4-7, then the gap. The slope is measured from ticks 1 to 2.\r\n", .{});
+                log_line("[pulse] axis A, high amplitude, settled: ticks 0-3 forward, 4-7 reverse, then the gap. Slope is measured from ticks 1 to 2.\r\n", .{});
             }
             if (build_options.prober) {
                 // Read as a whole structure: the handler rewrites it once per
@@ -596,7 +596,7 @@ pub fn main() !void {
                 }
                 const sal = finite(r.saliency, 0.0);
                 const sal10: u32 = @intFromFloat(sal * 10.0 + 0.5);
-                log_line("[ind] L A/B/C {d}/{d}/{d} uH, sal {d}.{d}%, axis {d}.{d} deg, pulses {d}/{d}/{d} mV, peak {d} mA, why {d}/{d}/{d}, db {d}/{d}/{d}, dead {d}/{d}\r\n", .{
+                log_line("[ind] L A/B/C {d}/{d}/{d} uH, sal {d}.{d}%, axis {d}.{d} deg, pulses {d}/{d}/{d} mV, peak {d}/{d} mA, why {d}/{d}/{d}, db {d}/{d}/{d}, at {d}/{d}/{d}, dead {d}/{d}\r\n", .{
                     l_uh[0],
                     l_uh[1],
                     l_uh[2],
@@ -608,12 +608,16 @@ pub fn main() !void {
                     @as(u32, @intFromFloat(finite(r.volts_lo[1] * 1000.0, 0.0) + 0.5)),
                     @as(u32, @intFromFloat(finite(r.volts_lo[2] * 1000.0, 0.0) + 0.5)),
                     @as(u32, @intFromFloat(finite(r.peak_amp * 1000.0, 0.0) + 0.5)),
+                    @as(u32, @intFromFloat(finite(r.peak_any * 1000.0, 0.0) + 0.5)),
                     r.why[0],
                     r.why[1],
                     r.why[2],
                     @as(i32, @intFromFloat(finite(r.db[0], 0.0))),
                     @as(i32, @intFromFloat(finite(r.db[1], 0.0))),
                     @as(i32, @intFromFloat(finite(r.db[2], 0.0))),
+                    r.at[0][0],
+                    r.at[1][0],
+                    r.at[2][0],
                     r.dead,
                     r.cycles,
                 });

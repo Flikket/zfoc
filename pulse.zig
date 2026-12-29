@@ -111,8 +111,13 @@ pub const Result = struct {
     axis: f32 = 0.0,
     /// Completed cycles.
     cycles: u32 = 0,
-    /// Largest current seen during the cycle that produced this result.
+    /// Largest current seen during the cycle that produced this result, at the
+    /// pulse ticks only and over every tick respectively.
     peak_amp: f32 = 0.0,
+    peak_any: f32 = 0.0,
+    /// Tick at which the steepest pair was found, per (axis, amplitude). If this
+    /// is larger than 2 the pulse is arriving later than the schedule says.
+    at: [3][2]u8 = .{ .{ 0, 0 }, .{ 0, 0 }, .{ 0, 0 } },
     /// Cycles in which at least one axis saw no conduction at both amplitudes:
     /// the pulses are too small for this bridge, raise `volts_lo`/`volts_hi`.
     dead: u32 = 0,
@@ -145,6 +150,14 @@ pub const Prober = struct {
     ///     nothing like the same, so its slope must not be mixed in.
     acc: [3][2]f32 = .{ .{ 0.0, 0.0 }, .{ 0.0, 0.0 }, .{ 0.0, 0.0 } },
     n: [3][2]u32 = .{ .{ 0, 0 }, .{ 0, 0 }, .{ 0, 0 } },
+    /// Tick at which the steepest pair of that pulse was found. The window is
+    /// searched rather than assumed, because the duty written in an interrupt
+    /// reaches the bridge later than the interrupt itself and the delay is not
+    /// documented anywhere: the board's first trace came back all zeros while
+    /// the frames showed four amps of swing.
+    at: [3][2]u8 = .{ .{ 0, 0 }, .{ 0, 0 }, .{ 0, 0 } },
+    /// Magnitude of the steepest pair so far in the pulse being accumulated.
+    best: [3][2]f32 = .{ .{ 0.0, 0.0 }, .{ 0.0, 0.0 }, .{ 0.0, 0.0 } },
     /// Current along the active axis at the previous tick, for the slope.
     prev: f32 = 0.0,
     /// The first sub cycle of the first cycle, one entry per tick: the current
@@ -155,6 +168,10 @@ pub const Prober = struct {
     /// where the current actually starts.
     trace: [30]f32 = .{0.0} ** 30,
     trace_ready: bool = false,
+    /// Largest current of *any* tick in the cycle, pulse or gap. When this is
+    /// large and the per pulse peak is zero, current is flowing and the sampling
+    /// window is in the wrong place; when both are zero, nothing is conducting.
+    peak_any: f32 = 0.0,
     /// Largest current magnitude seen since the last measurement cycle, per
     /// (axis, amplitude).
     peak: [3][2]f32 = .{ .{ 0.0, 0.0 }, .{ 0.0, 0.0 }, .{ 0.0, 0.0 } },
@@ -197,6 +214,7 @@ pub const Prober = struct {
             self.acc = .{ .{ 0.0, 0.0 }, .{ 0.0, 0.0 }, .{ 0.0, 0.0 } };
             self.n = .{ .{ 0, 0 }, .{ 0, 0 }, .{ 0, 0 } };
             self.peak = .{ .{ 0.0, 0.0 }, .{ 0.0, 0.0 }, .{ 0.0, 0.0 } };
+            self.peak_any = 0.0;
         }
         const s = t / sub;
         const w = t % sub;
@@ -214,19 +232,44 @@ pub const Prober = struct {
         const in_on = w < cfg.on_ticks;
         const in_off = w >= cfg.on_ticks and w < cfg.on_ticks + cfg.off_ticks;
         if (in_on or in_off) self.peak[axis][amp] = @max(self.peak[axis][amp], @abs(c_now));
+        self.peak_any = @max(self.peak_any, @abs(c_now));
 
-        // The sample at tick 1 is the first that carries this pulse's voltage
-        // (the sample at tick 0 was taken before the duty was written), so the
-        // pair (1, 2) is the first clean measurement of the ramp, taken from a
-        // current that started at zero.
-        if (in_on and w == 2) {
+        // Search the pulse for the steepest pair of consecutive samples instead
+        // of assuming where it is. The duty written here reaches the bridge a
+        // period or two later, the delay is nowhere documented, and the board
+        // answered a fixed window with a slope of zero while the frames showed
+        // four amps of current. The steepest pair is also the earliest part of
+        // the ramp, which is where the winding resistance distorts it least.
+        //
+        // The window is widened by two ticks past the nominal end of the pulse
+        // to allow for that delay, and the polarity still comes from the pulse
+        // schedule, not from the data.
+        if ((in_on or in_off) and w > 0) {
             const dt = 1.0 / cfg.sample_hz;
-            self.acc[axis][amp] += sign * (c_now - self.prev) / dt;
-            self.n[axis][amp] += 1;
+            const slope = sign * (c_now - self.prev) / dt;
+            if (slope > self.best[axis][amp]) {
+                self.best[axis][amp] = slope;
+                self.at[axis][amp] = @intCast(w);
+            }
+        }
+        // End of the sub cycle: keep the steepest pair found, drop the rest.
+        if (w + 1 == sub) {
+            if (self.best[axis][amp] > 0.0) {
+                self.acc[axis][amp] += self.best[axis][amp];
+                self.n[axis][amp] += 1;
+            }
+            self.best[axis][amp] = 0.0;
         }
         self.prev = c_now;
-        if (t < self.trace.len) self.trace[t] = c_now;
-        if (t + 1 == self.trace.len and !self.trace_ready) self.trace_ready = true;
+        // One settled sub cycle, not the first one: the first cycle runs while
+        // the bridge is still being switched on and its trace was all zeros.
+        // Sub cycle 1 is axis A, positive, high amplitude.
+        const first = self.subTicks();
+        const cyc = self.tick / cycle;
+        if (cyc == 20 and t >= first and t < first + self.trace.len) {
+            self.trace[t - first] = c_now;
+            if (t + 1 == first + self.trace.len) self.trace_ready = true;
+        }
 
         if (t + 1 == cycle) self.compute();
 
@@ -302,6 +345,8 @@ pub const Prober = struct {
             .cycles = self.res.cycles + 1,
             .dead = self.res.dead + @as(u32, if (dead > 0) 1 else 0),
             .peak_amp = self.peak[0][0],
+            .peak_any = self.peak_any,
+            .at = self.at,
         };
 
         // Adapt the amplitudes for the next cycle. The knee eats part of the
