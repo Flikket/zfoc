@@ -464,6 +464,7 @@ pub fn main() !void {
         log_line("[boot] The bridge's threshold is a constant, so it cancels in the difference of two slopes: this is the first method here that it does not spoil.\r\n", .{});
         log_line("[boot] Move the carriage slowly through the stroke and watch the axis column in the [ind] lines.\r\n", .{});
         log_line("[boot] 'dead' counts cycles where no axis conducted: if it climbs, the pulses are under the knee.\r\n", .{});
+    log_line("[boot] 'why 3' means the three axes disagree about the inductance by more than 2x: a contact or a wire, not a rotor. Check the resistance between the three motor terminals with the power off.\r\n", .{});
     }
 
     if (!info.observer_ok and info.phase_missing == null and !build_options.prober) {

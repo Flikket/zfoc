@@ -445,6 +445,27 @@ pub const Prober = struct {
             if (s_hi > 1e-3) rk[k] = s_lo / s_hi;
         }
 
+        // The three axes have to describe the same winding. If one of them reads
+        // twice the inductance of another, that is a contact or a wire, not a
+        // rotor: a saliency is (L_hi - L_lo)/L_mean and cannot be a factor of six.
+        // Say so instead of printing a capped number that looks like data.
+        {
+            var lo: f32 = 1e9;
+            var hi: f32 = 0.0;
+            for (0..3) |k| {
+                if (!ok[k] or inv[k] <= 0.0) continue;
+                const l = 1.0 / inv[k];
+                lo = @min(lo, l);
+                hi = @max(hi, l);
+            }
+            if (hi > 0.0 and lo > 0.0 and hi > 2.0 * lo) {
+                for (0..3) |k| {
+                    ok[k] = false;
+                    why[k] = 3;
+                }
+            }
+        }
+
         const c = (inv[0] + inv[1] + inv[2]) / 3.0;
         const p = inv[0] - c;
         const q = (inv[2] - inv[1]) / @sqrt(3.0);
