@@ -932,6 +932,18 @@ pub fn tim1cc_handler() void {
     block.update(ia, ib);
 
     if (build_options.prober) {
+        if (build_options.holdneg) {
+            // Leg A low, legs B and C high, held. The positive version of this
+            // carries 4.7 A on the bench and the negative one carries exactly
+            // nothing, with the bridge switching correctly: the reverse direction
+            // is dead. Watch a phase output here - a leg that never reaches the
+            // rail is a high side that never turns on, which on this driver means
+            // its bootstrap never charged.
+            set_duty(hfi.svpwm(pulse.axisVolts(0, -2.0), vdc_live));
+            if (isr_ticks % telemetry_div == 0) publish_telemetry();
+            if (cm.TIM1.SR.CC4IF == 1) isr_diag.overruns +%= 1;
+            return;
+        }
         if (build_options.hold50) {
             // Nothing switching, all three legs at half the bus. Measure the
             // three phase outputs to ground: equal means the legs are equal,

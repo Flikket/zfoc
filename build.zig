@@ -42,6 +42,14 @@ pub fn build(b: *std.Build) !void {
     // passing while the phase did nothing.
     const hold50 = b.option(bool, "hold50", "park the bridge at 50 percent, nothing else") orelse false;
     opts.addOption(bool, "hold50", hold50);
+
+    // The reverse vector, held forever instead of for the few hundred
+    // milliseconds the boot check uses. Same idea as hold50: the fault is visible
+    // on a meter or a scope only if the state can be held long enough to look at,
+    // and a window that has to be caught by power cycling is a window that gets
+    // missed. Minus two volts along phase A: leg A low, legs B and C high.
+    const holdneg = b.option(bool, "holdneg", "hold minus 2 V along phase A, nothing else") orelse false;
+    opts.addOption(bool, "holdneg", holdneg);
     const optimize: std.builtin.OptimizeMode = if (debug) .Debug else .ReleaseFast;
     const tests = b.addTest(.{
         .root_module = b.createModule(.{
