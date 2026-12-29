@@ -235,6 +235,22 @@ pub const Prober = struct {
     /// Largest current magnitude seen since the last measurement cycle, per
     /// (axis, amplitude).
     peak: [3][2]f32 = .{ .{ 0.0, 0.0 }, .{ 0.0, 0.0 }, .{ 0.0, 0.0 } },
+    /// Phase A has no shunt. Its current is the negative sum of the other two,
+    /// and a sum of two channels is only as good as the alignment of its terms:
+    /// on the bench they answer a tick apart, so the sum steps by a whole pulse
+    /// ramp the moment the second one catches up, and a search for the steepest
+    /// chord takes that step for the rise. This is the same winding measured
+    /// from phase B alone, which on an A pulse carries exactly half the A
+    /// current with the opposite sign. If the two disagree, the sum is wrong.
+    inv_a_b: f32 = 0.0,
+    /// Largest disagreement between the sum and twice phase B during an A
+    /// pulse, in amps: literally the size of the step the sum invents.
+    lag: f32 = 0.0,
+    first_ib: f32 = 0.0,
+    best_ib: [2]f32 = .{ 0.0, 0.0 },
+    acc_ib: [2]f32 = .{ 0.0, 0.0 },
+    n_ib: [2]u32 = .{ 0, 0 },
+    s_ib: [2]f32 = .{ 0.0, 0.0 },
     /// Amplitude of the small pulse, adapted per axis between cycles.
     volts_lo: [3]f32 = .{ 0.0, 0.0, 0.0 },
 
@@ -310,6 +326,9 @@ pub const Prober = struct {
             self.n = .{ .{ 0, 0 }, .{ 0, 0 }, .{ 0, 0 } };
             self.peak = .{ .{ 0.0, 0.0 }, .{ 0.0, 0.0 }, .{ 0.0, 0.0 } };
             self.peak_any = 0.0;
+            self.lag = 0.0;
+            self.acc_ib = .{ 0.0, 0.0 };
+            self.n_ib = .{ 0, 0 };
         }
         const s = t / sub;
         const w = t % sub;
@@ -342,6 +361,9 @@ pub const Prober = struct {
         const in_on = w < cfg.on_ticks;
         if (in_on) self.peak[axis][amp] = @max(self.peak[axis][amp], @abs(c_now));
         self.peak_any = @max(self.peak_any, @abs(c_now));
+        // The sum should be twice phase B. Whatever it is more than that is the
+        // misalignment, and it is printed so it can be seen rather than argued.
+        if (axis == 0 and in_on) self.lag = @max(self.lag, @abs(c_now + 2.0 * ib));
 
         // Search the pulse for the steepest pair of consecutive samples instead
         // of assuming where it is. The duty written here reaches the bridge a
@@ -353,7 +375,10 @@ pub const Prober = struct {
         // The window is widened by two ticks past the nominal end of the pulse
         // to allow for that delay, and the polarity still comes from the pulse
         // schedule, not from the data.
-        if (in_on and w == 0) self.first_c = c_now;
+        if (in_on and w == 0) {
+            self.first_c = c_now;
+            self.first_ib = ib;
+        }
         if (in_on and w > 0) {
             const dt = 1.0 / cfg.sample_hz;
             const span_ticks: u32 = @min(w, @as(u32, cfg.chord_ticks));
@@ -363,6 +388,11 @@ pub const Prober = struct {
                 self.best[axis][amp] = slope;
                 self.at[axis][amp] = @intCast(w);
             }
+            // The same chord on phase B alone, for axis A only.
+            if (axis == 0) {
+                const s_ib_ = -(ib - self.first_ib) / span;
+                if (s_ib_ > self.best_ib[amp]) self.best_ib[amp] = s_ib_;
+            }
         }
         // End of the sub cycle: keep the steepest pair found, drop the rest.
         if (w + 1 == sub) {
@@ -371,6 +401,13 @@ pub const Prober = struct {
                 self.n[axis][amp] += 1;
             }
             self.best[axis][amp] = 0.0;
+            if (axis == 0) {
+                if (self.best_ib[amp] > 0.0) {
+                    self.acc_ib[amp] += self.best_ib[amp];
+                    self.n_ib[amp] += 1;
+                }
+                self.best_ib[amp] = 0.0;
+            }
         }
         self.prev = c_now;
         // One settled sub cycle, not the first one: the first cycle runs while
@@ -471,6 +508,20 @@ pub const Prober = struct {
                 }
             }
         }
+
+        // Axis A from phase B's shunt: on an A pulse diB/dt = -v/(2L), so
+        // 1/L = 2 diB/dt / v, and the two amplitude method is the same as for
+        // the sum. Independent of the other channel, therefore immune to the
+        // tick of misalignment that the sum cannot escape.
+        for (0..2) |a| {
+            self.s_ib[a] = if (self.n_ib[a] > 0)
+                self.acc_ib[a] / @as(f32, @floatFromInt(self.n_ib[a]))
+            else
+                0.0;
+        }
+        const dv_ib = self.volts_lo[0] * (self.cfg.hi_ratio - 1.0);
+        const d_ib = self.s_ib[1] - self.s_ib[0];
+        self.inv_a_b = if (dv_ib > 0.1 and d_ib > 0.0) 2.0 * d_ib / dv_ib else 0.0;
 
         const c = (inv[0] + inv[1] + inv[2]) / 3.0;
         const p = inv[0] - c;

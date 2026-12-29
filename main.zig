@@ -754,10 +754,12 @@ pub fn main() !void {
                 }
                 const sal = finite(r.saliency, 0.0);
                 const sal10: u32 = @intFromFloat(sal * 10.0 + 0.5);
-                log_line("[ind] L A/B/C {d}/{d}/{d} uH, sal {d}.{d}%, axis {d}.{d} deg, pulses {d}/{d}/{d} mV, peak A/B/C {d}/{d}/{d}, any {d} mA, why {d}/{d}/{d}, db {d}/{d}/{d}, at {d}/{d}/{d}, dead {d}/{d}\r\n", .{
+                log_line("[ind] L A/B/C {d}/{d}/{d} uH (A from B: {d}), lag {d} mA, sal {d}.{d}%, axis {d}.{d} deg, pulses {d}/{d}/{d} mV, peak A/B/C {d}/{d}/{d}, any {d} mA, why {d}/{d}/{d}, db {d}/{d}/{d}, at {d}/{d}/{d}, dead {d}/{d}\r\n", .{
                     l_uh[0],
                     l_uh[1],
                     l_uh[2],
+                    if (prober.inv_a_b > 0.0) @as(u32, @intFromFloat(finite(1e6 / prober.inv_a_b, 0.0) + 0.5)) else 0,
+                    @as(u32, @intFromFloat(finite(prober.lag * 1000.0, 0.0) + 0.5)),
                     sal10 / 10,
                     sal10 % 10,
                     at2 / 10,
