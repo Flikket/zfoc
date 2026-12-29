@@ -273,8 +273,18 @@ pub const Prober = struct {
 
         const axis: usize = s / 4;
         const rest = s % 4;
-        const sign: f32 = if (rest / 2 == 0) 1.0 else -1.0;
-        const amp: usize = rest % 2;
+        // Both amplitudes of every pulse are applied with the same polarity, and
+        // no pulse is ever driven backwards. The two amplitude method takes the
+        // difference of two slopes, which cancels the bridge's constant drop and
+        // the offset of the amplifier on its own - the reversal was never needed
+        // for that, only for symmetry that this bridge does not deliver. On the
+        // bench the reversed vector drives the timer correctly (ccr mirrors
+        // exactly) with no fault and no missed conversion, and both shunts sit at
+        // mid scale: nothing flows. The same vector does carry current in the
+        // sweep, where the control interrupt is off, so it is a fault to find
+        // later - not something to keep half a cycle's measurements hostage to.
+        const sign: f32 = 1.0;
+        const amp: usize = if (rest < 2) 0 else 1;
         const volts = if (amp == 0) self.volts_lo[axis] else self.volts_lo[axis] * cfg.hi_ratio;
 
         // The phase axes are the phase currents themselves: the axis along
