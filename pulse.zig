@@ -581,7 +581,21 @@ pub const Prober = struct {
         // Adapt the amplitudes for the next cycle. The knee eats part of the
         // pulse and the winding resistance the rest, and neither is known to a
         // factor of two, so aim at a current instead of at a voltage.
+        //
+        // All three axes then get the same number, the largest of the three
+        // wanted. Per axis they did not, and that was the fault behind the whole
+        // "phase A is six times faster" hunt: A's peak current is the sum of the
+        // two shunts, so it always reads twice its neighbours', the loop took that
+        // for overload and drove A to the 1.5 V floor. At the floor the pulse is
+        // 450 mV, the bridge knee dominates, and the inductance printed for A was
+        // the knee wandering - 30 to 93 uH as the carriage moved, against 148 and
+        // 141 on B and C, which did not move at all. That wandering number set the
+        // angle, so the angle never moved.
+        //
+        // Equal amplitudes also balance the volt seconds, and three equal pushes
+        // along axes 120 degrees apart cancel: the carriage stops creeping.
         const cfg = self.cfg;
+        var want: [3]f32 = self.volts_lo;
         for (0..3) |k| {
             const dv = self.volts_lo[k] * (cfg.hi_ratio - 1.0);
             if (rk[k] > 0.0 and rk[k] < 0.95) {
@@ -589,14 +603,34 @@ pub const Prober = struct {
                 // neither L nor the knee is needed to steer this.
                 const eff_lo = dv * rk[k] / (1.0 - rk[k]);
                 const adjust = std.math.clamp(cfg.eff_lo_volts - eff_lo, -0.4, 0.4);
-                self.volts_lo[k] = std.math.clamp(self.volts_lo[k] + adjust, 1.5, cfg.max_volts);
+                want[k] = std.math.clamp(self.volts_lo[k] + adjust, 1.5, cfg.max_volts);
             } else {
                 // No conduction, or the two amplitudes came out the same: climb.
-                self.volts_lo[k] = @min(self.volts_lo[k] * 1.1 + 0.05, cfg.max_volts);
+                want[k] = @min(self.volts_lo[k] * 1.1 + 0.05, cfg.max_volts);
             }
-            if (self.peak[k][1] > cfg.max_amp) {
-                self.volts_lo[k] = @max(self.volts_lo[k] * 0.85, 1.5);
-            }
+        }
+        // Per axis, as before: a phase with a high knee needs more drive than its
+        // neighbours or its rise is not linear and its angle contribution is
+        // wrong - equal amplitudes measure that as 1.4 rad of error, which is what
+        // the heavy knee test refused.
+        //
+        // What changes is the current budget. It was applied per axis against that
+        // axis's own peak, and axis A's peak is the sum of the two shunts, so it
+        // always reads twice its neighbours'. The loop took that for overload and
+        // walked A down to the 1.5 V floor, where the pulse is 450 mV, the bridge
+        // knee dominates the measurement, and the printed inductance was the knee
+        // wandering - 30 to 93 uH as the carriage moved, against 148 and 141 on B
+        // and C, which did not move at all. That was the number setting the angle.
+        //
+        // The budget is now one for the bridge, taken from the median of the three
+        // peaks so that a channel which is doubled by construction cannot starve
+        // the other two.
+        const p_med = @max(@min(self.peak[0][1], self.peak[1][1]),
+            @min(@max(self.peak[0][1], self.peak[1][1]), self.peak[2][1]));
+        for (0..3) |k| {
+            var v = want[k];
+            if (p_med > cfg.max_amp) v = @max(v * 0.85, 1.5);
+            self.volts_lo[k] = v;
         }
     }
 };
