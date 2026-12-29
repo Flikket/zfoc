@@ -109,7 +109,24 @@ pub const Config = struct {
     /// angle improves from 0.09 rad at two ticks to 0.04. The rule in the README -
     /// the chord must be shorter than L/R - is the whole reason for the number.
     chord_ticks: u8 = 4,
+
+    /// Calibration mode, for finding out what the numbers actually are rather
+    /// than what they should be.
+    ///
+    /// Adaptation is off and all three axes run at `cal_volts`, so every chord
+    /// length is measured under identical drive. The inductance is then reported
+    /// once per chord length instead of once per cycle, which answers the
+    /// question the last logs could not: whether the first sample of a pulse is
+    /// half a step low, and how far into the pulse the rise stays linear. Each
+    /// span uses the same two amplitude subtraction as the normal path, so a
+    /// span whose number matches its neighbours is a span where the measurement
+    /// is clean.
+    cal: bool = false,
+    cal_volts: f32 = 2.0,
 };
+
+/// Chord lengths the calibration mode reports separately.
+pub const cal_spans: usize = 12;
 
 pub const Result = struct {
     /// 1/L along each phase axis, in 1/H.
@@ -118,6 +135,9 @@ pub const Result = struct {
     ok: [3]bool = .{ false, false, false },
     /// Amplitude of the small pulse per axis, in use for that cycle.
     volts_lo: [3]f32 = .{ 0.0, 0.0, 0.0 },
+    /// Calibration only: inductance in henries for each chord length in ticks,
+    /// per axis. Zero where that span had no usable pair of slopes.
+    cal_l: [3][cal_spans]f32 = .{ .{0.0} ** cal_spans, .{0.0} ** cal_spans, .{0.0} ** cal_spans },
     /// Why an axis produced no fit: 0 = fine, 1 = fewer than three usable
     /// slope samples (a pulse did not conduct), 2 = the two amplitudes gave the
     /// same slope (the second one never cleared the threshold either).
@@ -269,11 +289,20 @@ pub const Prober = struct {
     s_ib: [2]f32 = .{ 0.0, 0.0 },
     /// Amplitude of the small pulse, adapted per axis between cycles.
     volts_lo: [3]f32 = .{ 0.0, 0.0, 0.0 },
+    /// Calibration only: steepest chord slope per axis, chord length, amplitude.
+    cal_best: [3][cal_spans][2]f32 = .{
+        .{ .{ 0.0, 0.0 } } ** cal_spans,
+        .{ .{ 0.0, 0.0 } } ** cal_spans,
+        .{ .{ 0.0, 0.0 } } ** cal_spans,
+    },
 
     pub fn init(cfg: Config) Prober {
         return .{
             .cfg = cfg,
-            .volts_lo = .{ cfg.volts_lo, cfg.volts_lo, cfg.volts_lo },
+            .volts_lo = if (cfg.cal)
+                .{ cfg.cal_volts, cfg.cal_volts, cfg.cal_volts }
+            else
+                .{ cfg.volts_lo, cfg.volts_lo, cfg.volts_lo },
         };
     }
 
@@ -345,6 +374,11 @@ pub const Prober = struct {
             self.lag = 0.0;
             self.acc_ib = .{ 0.0, 0.0 };
             self.n_ib = .{ 0, 0 };
+            self.cal_best = .{
+                .{ .{ 0.0, 0.0 } } ** cal_spans,
+                .{ .{ 0.0, 0.0 } } ** cal_spans,
+                .{ .{ 0.0, 0.0 } } ** cal_spans,
+            };
         }
         const s = t / sub;
         const w = t % sub;
@@ -403,6 +437,10 @@ pub const Prober = struct {
             if (slope > self.best[axis][amp]) {
                 self.best[axis][amp] = slope;
                 self.at[axis][amp] = @intCast(w);
+            }
+            if (cfg.cal) {
+                const ci = @min(@as(usize, w), cal_spans - 1);
+                if (slope > self.cal_best[axis][ci][amp]) self.cal_best[axis][ci][amp] = slope;
             }
             // The same chord on phase B alone, for axis A only.
             if (axis == 0) {
@@ -547,7 +585,19 @@ pub const Prober = struct {
         const depth = @sqrt(p * p + q * q);
         self.slow_n = @min(self.slow_n + 1, 32);
 
+        var cal_l: [3][cal_spans]f32 = .{ .{0.0} ** cal_spans, .{0.0} ** cal_spans, .{0.0} ** cal_spans };
+        if (self.cfg.cal) {
+            for (0..3) |k| {
+                const dv = self.volts_lo[k] * (self.cfg.hi_ratio - 1.0);
+                for (1..cal_spans) |ci| {
+                    const d = self.cal_best[k][ci][1] - self.cal_best[k][ci][0];
+                    if (d > 1.0e3 and dv > 0.1) cal_l[k][ci] = dv / d;
+                }
+            }
+        }
+
         self.res = .{
+            .cal_l = cal_l,
             .inv = inv,
             .ok = ok,
             .why = why,
@@ -632,11 +682,11 @@ pub const Prober = struct {
         // shrank all three amplitudes, and kept phase A pinned at the floor where
         // its pulse is 450 mV and nothing about the winding can be measured. The
         // loop was fighting its own aim.
-        for (0..3) |k| {
+        if (!cfg.cal) for (0..3) |k| {
             var v = want[k];
             if (p_med > cfg.max_amp * 1.3) v = @max(v * 0.85, 1.5);
             self.volts_lo[k] = v;
-        }
+        };
     }
 };
 

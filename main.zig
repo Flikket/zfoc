@@ -301,6 +301,11 @@ fn setup_timing() void {
 }
 
 pub fn main() !void {
+    if (build_options.cal) {
+        prober.cfg.cal = true;
+        prober.cfg.cal_volts = build_options.calv;
+        prober.volts_lo = .{ build_options.calv, build_options.calv, build_options.calv };
+    }
     clocks.init();
     setup_timing(); // bounded: falls back to HSI instead of hanging
 
@@ -820,6 +825,28 @@ pub fn main() !void {
                     r.dead,
                     r.cycles,
                 });
+                if (build_options.cal) {
+                    // One line per axis: inductance in microhenry for chord
+                    // lengths 1 to cal_spans-1 ticks, left to right. A column
+                    // that disagrees with its neighbours is that many ticks of
+                    // measurement, not that many microhenries of winding.
+                    for (0..3) |k| {
+                        const axis_name: []const u8 = switch (k) {
+                            0 => "A",
+                            1 => "B",
+                            else => "C",
+                        };
+                        log_line("[cal] {s} " ++
+                            "{d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} uH by span 1..11, {d} mV\r\n", .{
+                            axis_name,
+                            cal_uh(r, k, 1),  cal_uh(r, k, 2),  cal_uh(r, k, 3),
+                            cal_uh(r, k, 4),  cal_uh(r, k, 5),  cal_uh(r, k, 6),
+                            cal_uh(r, k, 7),  cal_uh(r, k, 8),  cal_uh(r, k, 9),
+                            cal_uh(r, k, 10), cal_uh(r, k, 11),
+                            @as(u32, @intFromFloat(finite(r.volts_lo[k] * 1000.0, 0.0) + 0.5)),
+                        });
+                    }
+                }
                 if (r.cycles > 20 and (r.cycles % 200) < 2 and r.spread > 1.6) {
                     const s10: u32 = @intFromFloat(finite(r.spread * 10.0, 10.0) + 0.5);
                     log_line("[ind] the three phases need {d}.{d}x different drive: their thresholds are not equal, so the angle is coarse until that is fixed by hand.\r\n", .{ s10 / 10, s10 % 10 });
@@ -1069,6 +1096,13 @@ fn publish_telemetry() void {
 /// conversion of NaN or infinity (that is UB in a ReleaseFast build).
 fn finite(x: f32, fallback: f32) f32 {
     return if (std.math.isFinite(x)) x else fallback;
+}
+
+/// Microhenry for one axis at one chord length in ticks, 0 when that span had
+/// no usable pair of slopes.
+fn cal_uh(r: pulse.Result, axis: usize, span: usize) u32 {
+    const l = finite(r.cal_l[axis][span], 0.0);
+    return @intFromFloat(@max(l * 1e6, 0.0) + 0.5);
 }
 
 fn milli(x: f32) i32 {

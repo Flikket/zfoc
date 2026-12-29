@@ -32,6 +32,14 @@ pub fn build(b: *std.Build) !void {
     // is the only method so far that it does not spoil.
     const prober_mode = b.option(bool, "prober", "standstill pulse prober, no carrier (default true)") orelse true;
     opts.addOption(bool, "prober", prober_mode);
+    // Calibration mode for the prober: fixed amplitude on all three axes, no
+    // adaptation, and the inductance printed once per chord length. Answers
+    // whether the first sample of a pulse is low, and where the rise stops being
+    // linear, without any feedback loop arguing about it.
+    const cal = b.option(bool, "cal", "prober calibration: fixed amplitude, L per chord length") orelse false;
+    opts.addOption(bool, "cal", cal);
+    const calv = b.option(f32, "calv", "calibration amplitude in volts (default 2.0)") orelse 2.0;
+    opts.addOption(f32, "calv", calv);
 
     // Bridge parked at exactly 50 percent, nothing switching, no pulses. Three
     // phase outputs then sit at half the bus and can be compared with a
