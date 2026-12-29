@@ -96,6 +96,7 @@ var map_last_seq: u32 = 0xFFFF_FFFF;
 /// Consecutive quarter second windows in which nothing at all locked.
 var no_lock_windows: u32 = 0;
 var fault_reported: u32 = 0;
+var trace_printed: u32 = 0;
 
 /// Repeat the boot banner every N telemetry frames (50 Hz * 12 s).
 const banner_period: u32 = 600;
@@ -568,6 +569,20 @@ pub fn main() !void {
                 fault_reported = 1;
                 log_line("[fault] nFAULT went low: the driver shut its outputs down. Bridge parked, injection stopped.\r\n", .{});
                 log_line("[fault] sr1 is unreadable (SPI DEAD), so the cause is not in the log: overcurrent, overtemperature or undervoltage. Power cycle and watch nf: - if it comes back 1 the board survived.\r\n", .{});
+            }
+            if (build_options.prober and prober.trace_ready and trace_printed == 0) {
+                trace_printed = 1;
+                // The shape of one pulse, in mA, one number per interrupt:
+                // 4 ticks forward, 4 reverse, 18 of gap. If the current starts
+                // later than tick 1 the timer is reloading the duty a period
+                // late, and the sampling window has to move to match.
+                const tr = prober.trace;
+                log_line("[pulse] one sub cycle, phase A current per tick in mA: {d} {d} {d} {d} | {d} {d} {d} {d} | {d} {d} {d}\r\n", .{
+                    milli(tr[0]), milli(tr[1]), milli(tr[2]), milli(tr[3]),
+                    milli(tr[4]), milli(tr[5]), milli(tr[6]), milli(tr[7]),
+                    milli(tr[8]),  milli(tr[9]), milli(tr[10]),
+                });
+                log_line("[pulse] forward pulse is ticks 0-3, reverse 4-7, then the gap. The slope is measured from ticks 1 to 2.\r\n", .{});
             }
             if (build_options.prober) {
                 // Read as a whole structure: the handler rewrites it once per

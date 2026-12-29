@@ -147,6 +147,14 @@ pub const Prober = struct {
     n: [3][2]u32 = .{ .{ 0, 0 }, .{ 0, 0 }, .{ 0, 0 } },
     /// Current along the active axis at the previous tick, for the slope.
     prev: f32 = 0.0,
+    /// The first sub cycle of the first cycle, one entry per tick: the current
+    /// along phase A during a forward pulse, a reverse pulse and the gap. Written
+    /// once. This exists because the sampling window cannot be guessed from the
+    /// logs we have: the arithmetic is verified against the model, so a slope of
+    /// zero on the board means the samples are in the wrong place, and this says
+    /// where the current actually starts.
+    trace: [30]f32 = .{0.0} ** 30,
+    trace_ready: bool = false,
     /// Largest current magnitude seen since the last measurement cycle, per
     /// (axis, amplitude).
     peak: [3][2]f32 = .{ .{ 0.0, 0.0 }, .{ 0.0, 0.0 }, .{ 0.0, 0.0 } },
@@ -217,6 +225,8 @@ pub const Prober = struct {
             self.n[axis][amp] += 1;
         }
         self.prev = c_now;
+        if (t < self.trace.len) self.trace[t] = c_now;
+        if (t + 1 == self.trace.len and !self.trace_ready) self.trace_ready = true;
 
         if (t + 1 == cycle) self.compute();
 
