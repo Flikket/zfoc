@@ -577,12 +577,15 @@ pub fn main() !void {
                 // later than tick 1 the timer is reloading the duty a period
                 // late, and the sampling window has to move to match.
                 const tr = prober.trace;
-                log_line("[pulse] one sub cycle, phase A current per tick in mA: {d} {d} {d} {d} | {d} {d} {d} {d} | {d} {d} {d}\r\n", .{
-                    milli(tr[0]), milli(tr[1]), milli(tr[2]), milli(tr[3]),
-                    milli(tr[4]), milli(tr[5]), milli(tr[6]), milli(tr[7]),
-                    milli(tr[8]),  milli(tr[9]), milli(tr[10]),
-                });
-                log_line("[pulse] axis A, high amplitude, settled: ticks 0-3 forward, 4-7 reverse, then the gap. Slope is measured from ticks 1 to 2.\r\n", .{});
+                var k: usize = 0;
+                while (k + 10 <= tr.len) : (k += 10) {
+                    log_line("[pulse] ticks {d}-{d} mA: {d} {d} {d} {d} {d} {d} {d} {d} {d} {d}\r\n", .{
+                        k, k + 9,
+                        milli(tr[k]), milli(tr[k + 1]), milli(tr[k + 2]), milli(tr[k + 3]), milli(tr[k + 4]),
+                        milli(tr[k + 5]), milli(tr[k + 6]), milli(tr[k + 7]), milli(tr[k + 8]), milli(tr[k + 9]),
+                    });
+                }
+                log_line("[pulse] axis A, high amplitude, one whole sub cycle. Ticks 0-5 forward, 6-11 reverse, then the gap.\r\n", .{});
             }
             if (build_options.prober) {
                 // Read as a whole structure: the handler rewrites it once per

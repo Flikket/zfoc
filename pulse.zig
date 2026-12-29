@@ -162,11 +162,11 @@ pub const Prober = struct {
     prev: f32 = 0.0,
     /// The first sub cycle of the first cycle, one entry per tick: the current
     /// along phase A during a forward pulse, a reverse pulse and the gap. Written
-    /// once. This exists because the sampling window cannot be guessed from the
-    /// logs we have: the arithmetic is verified against the model, so a slope of
-    /// zero on the board means the samples are in the wrong place, and this says
-    /// where the current actually starts.
-    trace: [30]f32 = .{0.0} ** 30,
+    /// once, for the whole sub cycle. This exists because the sampling window
+    /// cannot be guessed from the logs: the arithmetic is verified against the
+    /// model, so a slope of zero on the board means the samples are in the wrong
+    /// place, and guessing where they should be has cost a flash per guess.
+    trace: [40]f32 = .{0.0} ** 40,
     trace_ready: bool = false,
     /// Largest current of *any* tick in the cycle, pulse or gap. When this is
     /// large and the per pulse peak is zero, current is flowing and the sampling
