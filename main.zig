@@ -190,6 +190,13 @@ const isr_diag = struct {
     var ccr_max: u16 = 0;
     var nfault: u32 = 1;
     var adc_misses: u32 = 0;
+    /// Cycles between two control interrupts, straight from the core's cycle
+    /// counter. The boot banner says 20 kHz because that is what the timer was
+    /// asked for; the scope says 40. Every slope here is divided by a dt taken
+    /// from the nominal rate, so if the real rate differs then every inductance
+    /// is wrong by that factor - and this settles it with a number.
+    var period_cyc: u32 = 0;
+    var last_cyc: u32 = 0;
     // synchronous demodulator on the raw counts
     /// Times the handler was still running when the next period's flag arrived.
     /// A control loop that does not fit in its period loses samples, and a lost
@@ -392,6 +399,9 @@ pub fn main() !void {
     cm.RCC.APB2RSTR.TIM1RST = 0;
     adv_tim_init(cm.TIM1, 0, pwm_arr);
     cm.TIM1.CR1.CEN = 1; // the ADC is triggered from TIM1, so start it now
+    // Free running cycle counter, for measuring the real interrupt rate.
+    mem_st(dwt_ctrl, mem_ld(dwt_ctrl) | (@as(u32, 1) << 24));
+    mem_st(dwt_cyccnt, 0);
     log_line("[boot] step 3/7: tim1 + adc started, duty 50%\r\n", .{});
 
     // --- gate driver is still disabled: first look at the current sense -----
@@ -545,7 +555,7 @@ pub fn main() !void {
             // Raw counts, the duty actually in the timer and whether the handler
             // has been parking the bridge: "0 mA" on its own cannot say whether
             // that is no current, no conversion, or a bridge that was shut down.
-            log_line("[static] vbus {d}.{d} V, ia {d} mA ib {d} mA | nf {d} parked {d} ccr {d}/{d}/{d} raw {d}/{d}/{d} miss {d}\r\n", .{
+            log_line("[static] vbus {d}.{d} V, ia {d} mA ib {d} mA | nf {d} parked {d} ccr {d}/{d}/{d} raw {d}/{d}/{d} miss {d} isr {d} cyc\r\n", .{
                 vb10 / 10,
                 vb10 % 10,
                 milli(isr_diag.ia),
@@ -559,6 +569,7 @@ pub fn main() !void {
                 isr_diag.raw_b,
                 isr_diag.raw_c,
                 isr_diag.adc_misses,
+                isr_diag.period_cyc,
             });
         }
         // The same hold with the opposite sign. A real current flips with it; a
@@ -575,7 +586,7 @@ pub fn main() !void {
             // Raw counts, the duty actually in the timer and whether the handler
             // has been parking the bridge: "0 mA" on its own cannot say whether
             // that is no current, no conversion, or a bridge that was shut down.
-            log_line("[static] vbus {d}.{d} V, ia {d} mA ib {d} mA | nf {d} parked {d} ccr {d}/{d}/{d} raw {d}/{d}/{d} miss {d}\r\n", .{
+            log_line("[static] vbus {d}.{d} V, ia {d} mA ib {d} mA | nf {d} parked {d} ccr {d}/{d}/{d} raw {d}/{d}/{d} miss {d} isr {d} cyc\r\n", .{
                 vb10 / 10,
                 vb10 % 10,
                 milli(isr_diag.ia),
@@ -589,6 +600,7 @@ pub fn main() !void {
                 isr_diag.raw_b,
                 isr_diag.raw_c,
                 isr_diag.adc_misses,
+                isr_diag.period_cyc,
             });
         }
         // Same 2 V, three shapes. A square with one edge per period against a
@@ -837,6 +849,11 @@ pub fn main() !void {
 pub fn tim1cc_handler() void {
     if (cm.TIM1.SR.CC4IF != 1) return;
     cm.TIM1.SR.CC4IF = 0;
+    {
+        const now = mem_ld(dwt_cyccnt);
+        if (isr_diag.last_cyc != 0) isr_diag.period_cyc = now -% isr_diag.last_cyc;
+        isr_diag.last_cyc = now;
+    }
 
     isr_ticks +%= 1;
     isr_diag.nfault = if (mem_ld(gpiod_idr) & gpiod_nfault != 0) 1 else 0;
@@ -1064,6 +1081,8 @@ const gpiod_nfault: u32 = 1 << 2;
 const adc_cr2: usize = 0x08;
 const tim1_sr: usize = 0x10; // NOT 0x04: that is CR2, where MMS = 111 holds bit 4 high
 const tim1_cc4if: u32 = 1 << 4;
+const dwt_ctrl: usize = 0xE000EDFC;
+const dwt_cyccnt: usize = 0xE0001004;
 const adc_jsqr: usize = 0x38;
 const adc_smpr1: usize = 0x0C;
 /// ADC common control register (shared by ADC1/2/3), for the internal reference.
