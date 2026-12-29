@@ -382,6 +382,33 @@ fn axisCurrent(k: usize, ia: f32, ib: f32) f32 {
 
 const dt20k = 1.0 / 20_000.0;
 
+test "a short time constant is not a barrier" {
+    // Phase A on the bench measures 4.6 ohm against 146 uH, i.e. L/R = 32 us,
+    // shorter than the 50 us sample spacing. That looked like the reason the
+    // slopes came back zero, so this checks it: the steepest pair found inside
+    // the pulse is still the rise, and 4.6 ohm measures fine. Whatever is wrong
+    // on the board, it is not the time constant.
+    for ([_]f32{ 0.8, 2.0, 3.5, 4.6 }) |rs| {
+        var motor = hfi.Motor{ .theta = 0.9, .knee = 1.5, .rs = rs };
+        var prober = Prober.init(.{});
+        var guard: usize = 0;
+        while (prober.res.cycles < 300 and guard < 6_000_000) : (guard += 1) {
+            const ab = motor.currents();
+            const v = prober.step(ab[0], ab[1]);
+            motor.step(v, dt20k);
+        }
+        const r = prober.res;
+        var err = @abs(r.axis - 0.9);
+        if (err > std.math.pi / 2.0) err = std.math.pi - err;
+        std.debug.print("rs {d:.2} (L/R {d:.0} us): err {d:.3} db {d:.0}/{d:.0}/{d:.0}\n", .{
+            rs, 146e-6 / rs * 1e6, err, r.db[0], r.db[1], r.db[2],
+        });
+        try std.testing.expect(r.ok[0] and r.ok[1] and r.ok[2]);
+        try std.testing.expect(err < 0.10);
+        try std.testing.expect(r.db[0] > 1000.0);
+    }
+}
+
 test "one phase with a higher threshold does not blind the other two" {
     // The bench board: B and C conduct from about 1 V, phase A only from about
     // 1.5 V, so a shared amplitude that suits B puts nothing through A. This is
