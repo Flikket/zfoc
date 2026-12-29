@@ -502,11 +502,13 @@ pub fn main() !void {
             clocks.delay_ms(40);
             const ra = @atomicLoad(u32, &telemetry.raw_a, .monotonic);
             const rb = @atomicLoad(u32, &telemetry.raw_b, .monotonic);
-            log_line("[static] ra {d} rb {d} -> ia {d} mA ib {d} mA\r\n", .{
+            log_line("[static] ra {d} rb {d} -> ia {d} mA ib {d} mA, isr {d}, miss {d}\r\n", .{
                 ra,
                 rb,
                 milli(adc_to_amps(@intCast(ra), current_offset_v[0])),
                 milli(adc_to_amps(@intCast(rb), current_offset_v[1])),
+                isr_ticks,
+                isr_diag.adc_misses,
             });
         }
         // The same hold with the opposite sign. A real current flips with it; a
@@ -520,11 +522,13 @@ pub fn main() !void {
             clocks.delay_ms(40);
             const ra = @atomicLoad(u32, &telemetry.raw_a, .monotonic);
             const rb = @atomicLoad(u32, &telemetry.raw_b, .monotonic);
-            log_line("[static] ra {d} rb {d} -> ia {d} mA ib {d} mA\r\n", .{
+            log_line("[static] ra {d} rb {d} -> ia {d} mA ib {d} mA, isr {d}, miss {d}\r\n", .{
                 ra,
                 rb,
                 milli(adc_to_amps(@intCast(ra), current_offset_v[0])),
                 milli(adc_to_amps(@intCast(rb), current_offset_v[1])),
+                isr_ticks,
+                isr_diag.adc_misses,
             });
         }
         // Same 2 V, three shapes. A square with one edge per period against a
@@ -916,7 +920,10 @@ fn milli_pp(lo: f32, hi: f32) u32 {
 }
 
 fn dump_hold(tr: [40]f32, label: []const u8) void {
-    log_line("[static] {s}:\r\n", .{label});
+    // isr_ticks tells whether the interrupt ran at all in that window: forty
+    // zeros with a ticking counter is a real zero current, forty zeros with a
+    // frozen counter is an interrupt that never completed a pass.
+    log_line("[static] {s} (isr {d}, adc miss {d}):\r\n", .{ label, isr_ticks, isr_diag.adc_misses });
     var k: usize = 0;
     while (k + 10 <= tr.len) : (k += 10) {
         log_line("[static]   {d} {d} {d} {d} {d} {d} {d} {d} {d} {d}\r\n", .{
