@@ -46,7 +46,12 @@ pub const vec3 = hfi.vec3;
 
 pub const Config = struct {
     /// How often `step` is called, i.e. the PWM frequency.
-    sample_hz: f32 = 20_000.0,
+    /// The real interrupt rate, measured on the board from the core cycle
+    /// counter: 4198 cycles at 168 MHz. The timer was configured centre aligned
+    /// at 20 kHz but counts edge aligned, so the period is 2100/84 MHz = 25 us
+    /// and every slope was divided by twice the time it took. Every inductance
+    /// was therefore twice its real value.
+    sample_hz: f32 = 40_000.0,
 
     /// Starting amplitude of the small pulse. Each axis then adapts its own,
     /// independently, and the large one is `hi_ratio` times it.

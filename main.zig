@@ -2571,7 +2571,18 @@ fn adv_tim_init(tim: type, psc: u16, arr: u16) void {
     tim.CCR1.CCR1 = arr / 2;
     tim.CCR2.CCR2 = arr / 2;
     tim.CCR3.CCR3 = arr / 2;
-    tim.CCR4.CCR4 = arr - 1;
+    // CC4 also drives T1_TRGO, which is what starts the ADC. It has to fire
+    // while the low side is conducting, because that is the only time the shunt
+    // in the source of the low side FET carries the phase current - the rest of
+    // the period the amplifier output says nothing about the motor.
+    //
+    // Edge aligned, counting up: the high side conducts from 0 to duty and the
+    // low side from duty to the rollover, so the safe window is near the end and
+    // wide enough for every duty this code asks for. One count before the
+    // rollover was too close: the sample and hold closes 24 ns before the FETs
+    // switch again, inside the dead time and the ringing, and what it holds is
+    // the commutation rather than the current.
+    tim.CCR4.CCR4 = arr - arr / 8;
     tim.BDTR.* = @bitCast(@as(u32, 0b0_1_0_0_0_0_00_00011001));
 
     tim.SR.* = @bitCast(@as(u32, 0));
