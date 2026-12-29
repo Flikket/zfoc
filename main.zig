@@ -475,6 +475,33 @@ pub fn main() !void {
     @as(*u32, @ptrFromInt(0xE000E100)).* |= 1 << 27; // enable
     log_line("[boot] step 7/7: irq on, hfi running\r\n", .{});
 
+    if (build_options.prober) {
+        // Hold a steady vector along phase A and read the current back, with the
+        // interrupt running and writing the duty exactly as the pulses do. The
+        // pulses on the bench produce one corrupted sample and zeros; this says
+        // whether the driving itself works in this path.
+        prober.hold = true;
+        prober.hold_volts = 2.0;
+        clocks.delay_ms(60);
+        log_line("[static] holding 2000 mV along phase A, current every 40 ms:\r\n", .{});
+        var n: u32 = 0;
+        while (n < 8) : (n += 1) {
+            clocks.delay_ms(40);
+            const ra = @atomicLoad(u32, &telemetry.raw_a, .monotonic);
+            const rb = @atomicLoad(u32, &telemetry.raw_b, .monotonic);
+            log_line("[static] ra {d} rb {d} -> ia {d} mA ib {d} mA\r\n", .{
+                ra,
+                rb,
+                milli(adc_to_amps(@intCast(ra), current_offset_v[0])),
+                milli(adc_to_amps(@intCast(rb), current_offset_v[1])),
+            });
+        }
+        prober.hold = false;
+        set_duty(.{ 0.5, 0.5, 0.5 });
+        clocks.delay_ms(40);
+        log_line("[static] done, back to pulses\r\n", .{});
+    }
+
     // --- telemetry loop ----------------------------------------------------
     var seen: u32 = 0;
     var idle: u32 = 0;

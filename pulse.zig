@@ -158,6 +158,9 @@ pub const Prober = struct {
     at: [3][2]u8 = .{ .{ 0, 0 }, .{ 0, 0 }, .{ 0, 0 } },
     /// Magnitude of the steepest pair so far in the pulse being accumulated.
     best: [3][2]f32 = .{ .{ 0.0, 0.0 }, .{ 0.0, 0.0 }, .{ 0.0, 0.0 } },
+    /// Steady vector instead of pulses, for the boot check.
+    hold: bool = false,
+    hold_volts: f32 = 3.0,
     /// Current along the active axis at the previous tick, for the slope.
     prev: f32 = 0.0,
     /// The first sub cycle of the first cycle, one entry per tick: the current
@@ -207,6 +210,12 @@ pub const Prober = struct {
     /// measured now.
     pub fn step(self: *Prober, ia: f32, ib: f32) vec3 {
         const cfg = self.cfg;
+        // Boot check: hold one vector steady instead of pulsing. If current
+        // flows here but not during the pulses, conduction is fine and the
+        // problem is in how the pulses are switched; if it does not flow here
+        // either, then the interrupt path itself cannot drive the bridge, and
+        // no amount of work on the estimator will help.
+        if (self.hold) return axisVolts(0, self.hold_volts);
         const sub = self.subTicks();
         const cycle = 12 * sub;
         const t = self.tick % cycle;
