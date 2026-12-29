@@ -192,6 +192,13 @@ pub const Prober = struct {
     /// eighteen, and the resistance's share of that barely differs between the
     /// two amplitudes, so the difference still cancels it.
     first_c: f32 = 0.0,
+    /// Slow average of the mean slope per (axis, amplitude). One cycle holds two
+    /// pulses per amplitude, and a difference of two such slopes carries about
+    /// ten percent of noise while the saliency being measured is of the same
+    /// order - which is why the fitted angle jumped between 0 and 90 degrees and
+    /// the saliency came out above 100 percent, a number that cannot exist.
+    s_slow: [3][2]f32 = .{ .{ 0.0, 0.0 }, .{ 0.0, 0.0 }, .{ 0.0, 0.0 } },
+    slow_n: u32 = 0,
     /// The first sub cycle of the first cycle, one entry per tick: the current
     /// along phase A during a forward pulse, a reverse pulse and the gap. Written
     /// once, for the whole sub cycle. This exists because the sampling window
@@ -400,8 +407,21 @@ pub const Prober = struct {
                 dead += 1;
                 continue;
             }
-            const s_lo = self.acc[k][0] / @as(f32, @floatFromInt(self.n[k][0]));
-            const s_hi = self.acc[k][1] / @as(f32, @floatFromInt(self.n[k][1]));
+            const m_lo = self.acc[k][0] / @as(f32, @floatFromInt(self.n[k][0]));
+            const m_hi = self.acc[k][1] / @as(f32, @floatFromInt(self.n[k][1]));
+            // Seed on the first cycle that has data, then move by 1/32 of the
+            // way each cycle: about 0.7 s to settle, fast enough to follow a
+            // carriage pushed by hand.
+            const a = 1.0 / @as(f32, @floatFromInt(@min(self.slow_n + 1, 32)));
+            if (self.s_slow[k][1] <= 0.0) {
+                self.s_slow[k][0] = m_lo;
+                self.s_slow[k][1] = m_hi;
+            } else {
+                self.s_slow[k][0] += a * (m_lo - self.s_slow[k][0]);
+                self.s_slow[k][1] += a * (m_hi - self.s_slow[k][1]);
+            }
+            const s_lo = self.s_slow[k][0];
+            const s_hi = self.s_slow[k][1];
             const db = s_hi - s_lo;
             dbk[k] = db;
             if (@abs(db) < 1.0e3) {
@@ -426,6 +446,7 @@ pub const Prober = struct {
         var axis = 0.5 * std.math.atan2(q, p);
         if (axis < 0.0) axis += std.math.pi;
         const depth = @sqrt(p * p + q * q);
+        self.slow_n = @min(self.slow_n + 1, 32);
 
         self.res = .{
             .inv = inv,
@@ -443,7 +464,9 @@ pub const Prober = struct {
                 break :blk if (lo > 1e-3) hi / lo else 1.0;
             },
             .l_mean = if (c > 0.0) 1.0 / c else 0.0,
-            .saliency = if (c > 0.0) 100.0 * depth / c else 0.0,
+            // Capped at 100: a saliency is (L_hi - L_lo)/L_mean by construction,
+            // so anything above one is the fit failing, not a measurement.
+            .saliency = if (c > 0.0) @min(100.0 * depth / c, 100.0) else 0.0,
             .axis = axis,
             .cycles = self.res.cycles + 1,
             .dead = self.res.dead + @as(u32, if (dead > 0) 1 else 0),
