@@ -106,6 +106,11 @@ var map_last_seq: u32 = 0xFFFF_FFFF;
 var no_lock_windows: u32 = 0;
 var fault_reported: u32 = 0;
 var trace_last_gen: u32 = 0;
+/// Set once when a prober build is asked to measure without ever having run a
+/// cycle - which is what hold50 and holdneg do, by design. Printing the default
+/// zeros in that state was read as a broken prober and cost a session of
+/// hunting a hardware fault that the sweep had already disproved.
+var parked_note: u8 = 0;
 
 /// Repeat the boot banner every N telemetry frames (50 Hz * 12 s).
 const banner_period: u32 = 600;
@@ -769,7 +774,12 @@ pub fn main() !void {
                 log_line("[pulse] axis A, low amplitude: {d} ticks of pulse, then the gap. The first block is the sum (phase A), the second is phase B alone, then the compare register.\r\n", .{prober.cfg.on_ticks});
                 log_line("[pulse] the winding is symmetric, so on an A pulse phase B must be half the sum and of the opposite sign. If it is not, the two shunts are not being sampled at the same instant and the sum is an error, not a current.\r\n", .{});
             }
-            if (build_options.prober) {
+            if (build_options.prober and prober.res.cycles == 0) {
+                if (parked_note == 0) {
+                    parked_note = 1;
+                    log_line("[ind] the prober has not completed a single cycle. This build parks the bridge, so the numbers that used to appear here were the default zeros and meant nothing. Flash the plain build to measure.\r\n", .{});
+                }
+            } else if (build_options.prober) {
                 // Read as a whole structure: the handler rewrites it once per
                 // measurement cycle (about 185 Hz here, 4 Hz of printing), so a
                 // torn value would be a mixed but valid set of numbers.
