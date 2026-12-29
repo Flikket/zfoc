@@ -70,7 +70,7 @@ pub const Config = struct {
     /// and there must be more than one pair: the slope falls as the current
     /// grows, because of the winding resistance, and fitting a line through
     /// those pairs removes R without knowing it.
-    on_ticks: u8 = 4,
+    on_ticks: u8 = 12,
     /// Reverse pulse, to bring the current back to zero.
     off_ticks: u8 = 4,
     /// Zero volts between sub cycles. This is not decoration: with a winding
@@ -80,6 +80,14 @@ pub const Config = struct {
     /// decay to nothing (L/R here is about 1.3 ms) so every pulse starts from
     /// the same place.
     gap_ticks: u8 = 18,
+    /// Longest span, in ticks, over which the rise is measured. A one tick pair
+    /// is the honest slope, but on this motor it is 1.5 counts of rise against a
+    /// 40 mA count - quantisation, not measurement. The chord runs over up to
+    /// this many ticks: long enough to be many counts, short enough that the
+    /// resistance is still nearly linear. A winding whose L/R is shorter than a
+    /// few ticks needs the chord cut to one, because there the current saturates
+    /// inside the window.
+    chord_ticks: u8 = 12,
 };
 
 pub const Result = struct {
@@ -177,6 +185,13 @@ pub const Prober = struct {
     hold_n: u32 = 0,
     /// Current along the active axis at the previous tick, for the slope.
     prev: f32 = 0.0,
+    /// Current along the active axis at the first tick of the pulse in progress.
+    /// The slope is taken against this, not against the previous tick: with
+    /// 1.8 mH of winding and 40 mA per count, one tick of rise is 1.5 counts,
+    /// which is quantisation and nothing else. Over the whole pulse it is around
+    /// eighteen, and the resistance's share of that barely differs between the
+    /// two amplitudes, so the difference still cancels it.
+    first_c: f32 = 0.0,
     /// The first sub cycle of the first cycle, one entry per tick: the current
     /// along phase A during a forward pulse, a reverse pulse and the gap. Written
     /// once, for the whole sub cycle. This exists because the sampling window
@@ -322,9 +337,12 @@ pub const Prober = struct {
         // The window is widened by two ticks past the nominal end of the pulse
         // to allow for that delay, and the polarity still comes from the pulse
         // schedule, not from the data.
+        if (in_on and w == 0) self.first_c = c_now;
         if (in_on and w > 0) {
             const dt = 1.0 / cfg.sample_hz;
-            const slope = sign * (c_now - self.prev) / dt;
+            const span_ticks: u32 = @min(w, @as(u32, cfg.chord_ticks));
+            const span = @as(f32, @floatFromInt(span_ticks)) * dt;
+            const slope = sign * (c_now - self.first_c) / span;
             if (slope > self.best[axis][amp]) {
                 self.best[axis][amp] = slope;
                 self.at[axis][amp] = @intCast(w);
@@ -479,7 +497,11 @@ test "a short time constant is not a barrier" {
     // on the board, it is not the time constant.
     for ([_]f32{ 0.8, 2.0, 3.5, 4.6 }) |rs| {
         var motor = hfi.Motor{ .theta = 0.9, .knee = 1.5, .rs = rs };
-        var prober = Prober.init(.{});
+        // One tick of chord here: these windings saturate inside a pulse, so the
+        // slope has to come from the rise before resistance bends it. The bench
+        // motor is the opposite case, 1.8 mH against 0.6 ohm, where a one tick
+        // pair is pure quantisation and the chord is what turns it into data.
+        var prober = Prober.init(.{ .chord_ticks = 1, .on_ticks = 4 });
         var guard: usize = 0;
         while (prober.res.cycles < 300 and guard < 6_000_000) : (guard += 1) {
             const ab = motor.currents();
@@ -541,7 +563,7 @@ test "the prober finds the axis through a threshold that killed every carrier" {
         // inside it and 1.6 is at the edge.
         for ([_]f32{ 0.15, 0.8, 1.0 }) |rs| {
         var motor = hfi.Motor{ .theta = 0.9, .knee = knee, .rs = rs };
-        var prober = Prober.init(.{});
+        var prober = Prober.init(.{ .chord_ticks = 1, .on_ticks = 4 });
         var k: usize = 0;
         const cycles_wanted: u32 = 200;
         var guard: usize = 0;
