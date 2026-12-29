@@ -32,6 +32,16 @@ pub fn build(b: *std.Build) !void {
     // is the only method so far that it does not spoil.
     const prober_mode = b.option(bool, "prober", "standstill pulse prober, no carrier (default true)") orelse true;
     opts.addOption(bool, "prober", prober_mode);
+
+    // Bridge parked at exactly 50 percent, nothing switching, no pulses. Three
+    // phase outputs then sit at half the bus and can be compared with a
+    // multimeter, which is the only instrument this bench has. A half dead leg -
+    // a gate resistor, a bootstrap, a DRV pin that never moves - shows up as a
+    // leg whose average is 0 or full rail while the other two are at half. The
+    // body diodes read perfect in that state, which is why the diode test kept
+    // passing while the phase did nothing.
+    const hold50 = b.option(bool, "hold50", "park the bridge at 50 percent, nothing else") orelse false;
+    opts.addOption(bool, "hold50", hold50);
     const optimize: std.builtin.OptimizeMode = if (debug) .Debug else .ReleaseFast;
     const tests = b.addTest(.{
         .root_module = b.createModule(.{

@@ -464,7 +464,10 @@ pub fn main() !void {
         log_line("[boot] The bridge's threshold is a constant, so it cancels in the difference of two slopes: this is the first method here that it does not spoil.\r\n", .{});
         log_line("[boot] Move the carriage slowly through the stroke and watch the axis column in the [ind] lines.\r\n", .{});
         log_line("[boot] 'dead' counts cycles where no axis conducted: if it climbs, the pulses are under the knee.\r\n", .{});
-    log_line("[boot] 'why 3' means the three axes disagree about the inductance by more than 2x: a contact or a wire, not a rotor. Check the resistance between the three motor terminals with the power off.\r\n", .{});
+        log_line("[boot] 'why 3' means the three axes disagree about the inductance by more than 2x: a contact or a wire, not a rotor. Check the resistance between the three motor terminals with the power off.\r\n", .{});
+        if (build_options.hold50) {
+            log_line("[boot] hold50: the bridge is parked at 50 percent and nothing switches. Measure the three phase outputs to ground with a DC multimeter: they must all read the same half rail. One leg at 0 V or at the rail is the fault the diode test cannot see.\r\n", .{});
+        }
     }
 
     if (!info.observer_ok and info.phase_missing == null and !build_options.prober) {
@@ -890,6 +893,15 @@ pub fn tim1cc_handler() void {
     block.update(ia, ib);
 
     if (build_options.prober) {
+        if (build_options.hold50) {
+            // Nothing switching, all three legs at half the bus. Measure the
+            // three phase outputs to ground: equal means the legs are equal,
+            // and a leg at 0 V or at the rail is the fault.
+            set_duty(.{ 0.5, 0.5, 0.5 });
+            if (isr_ticks % telemetry_div == 0) publish_telemetry();
+            if (cm.TIM1.SR.CC4IF == 1) isr_diag.overruns +%= 1;
+            return;
+        }
         // Pulses along three phase axes at two amplitudes. Each returns the
         // voltage for the next tick; the current is measured here, so the pulse
         // exactly covers the ticks it was scheduled for.
