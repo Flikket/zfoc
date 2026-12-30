@@ -472,6 +472,10 @@ pub fn main() !void {
     clocks.delay_us(40);
     cm.GPIOB.ODR.ODR12 = 1;
     clocks.delay_ms(10);
+    // The chip does not answer the first exchanges after the enable is released: they
+    // all come back as one constant word, and real answers start a dozen frames in.
+    // Spend those frames on dummies instead of on questions.
+    for (0..12) |_| _ = drv8301_cmd.transmit(0xFFFF);
 
     // Now that the driver is enabled, ask the same questions again - both words of
     // every exchange, and which values the control registers will hold - because at
