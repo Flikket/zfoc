@@ -51,7 +51,7 @@ pub fn build(b: *std.Build) !void {
     // every boot reads back cr1=0 cr2=0. So the number here has to be whichever
     // gain the chip is actually running at, and that is settled by measurement,
     // not by argument: hold a vector, compare the amps with volts over ohms.
-    const cgain = b.option(f32, "cgain", "current sense amplifier gain (default 40, which the boot now really writes)") orelse 40.0;
+    const cgain = b.option(f32, "cgain", "current sense amplifier gain the chip is running at (default 10: the spi never lands, so the chip keeps its power-on value)") orelse 10.0;
     opts.addOption(f32, "cgain", cgain);
     const crawl = b.option(f32, "crawl", "crawl torque in amps along the measured angle (default 0 = off)") orelse 0.0;
     opts.addOption(f32, "crawl", crawl);
