@@ -312,8 +312,11 @@ pub fn main() !void {
     }
     if (build_options.cal) {
         prober.cfg.cal = true;
-        prober.cfg.cal_volts = build_options.calv;
-        prober.volts_lo = .{ build_options.calv, build_options.calv, build_options.calv };
+        // Amplitude, so the sign of calv means nothing here: a negative calv is
+        // only ever meant for the hold directions.
+        const cav = @abs(build_options.calv);
+        prober.cfg.cal_volts = cav;
+        prober.volts_lo = .{ cav, cav, cav };
     }
     clocks.init();
     setup_timing(); // bounded: falls back to HSI instead of hanging
@@ -732,9 +735,13 @@ pub fn main() !void {
             // driven along A must read about I, -I/2, -I/2. A leg whose high side
             // never turns on reads zero on its own axis instead.
             const ib_ma_ = @atomicLoad(i32, &telemetry.ib_ma, .monotonic);
+            // Signed: calv is negative for the low directions, and an unsigned
+            // conversion of a negative number is undefined behaviour, which on
+            // this target hung the board rather than printing a wrong number.
+            const set_mv: i32 = @intFromFloat(finite(build_options.calv * 1000.0, 0.0) + 0.5);
             log_line("[hold] axis {d} at {d} mV: currents A/B/C {d}/{d}/{d} mA, ccr {d}/{d}/{d} of {d}\r\n", .{
                 build_options.calhold,
-                @as(u32, @intFromFloat(finite(build_options.calv * 1000.0, 0.0) + 0.5)),
+                set_mv,
                 ia_ma,
                 ib_ma_,
                 -(ia_ma + ib_ma_),
