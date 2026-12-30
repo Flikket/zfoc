@@ -120,6 +120,7 @@ const banner_period: u32 = 600;
 // ---------------------------------------------------------------------------
 
 const pulse = @import("pulse.zig");
+const refdrv = @import("refdrv.zig");
 
 var observer: hfi.Observer = undefined;
 /// Standstill inductance prober, used instead of the observer's carrier when
@@ -361,6 +362,16 @@ pub fn main() !void {
     cm.RCC.APB2ENR.ADC2EN = 1;
     cm.RCC.APB2ENR.ADC3EN = 1;
     log_line("[boot] step 1/7: clocks + uart done\r\n", .{});
+
+    // The oracle: the board's own firmware, copied in unchanged, run before any of
+    // this repository's pin or spi code has touched anything. Same binary, same
+    // board, same moment - so whatever it sees and we do not is a difference in
+    // code that can be bisected, not a difference in hardware that cannot.
+    {
+        const r = refdrv.read();
+        log_line("[ref] oracle: sr1={X} sr2={X} cr1={X} cr2={X}\r\n", .{ r[0], r[1], r[2], r[3] });
+    }
+
 
     // ADC clock: the register map has no ADCPRE field, so set it raw.
     // ADCPRE = /4 -> 10.5 MHz (the ADC is specified up to 36 MHz).
