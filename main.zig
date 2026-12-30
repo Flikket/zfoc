@@ -405,6 +405,30 @@ pub fn main() !void {
     spi_init(cm.SPI3);
     log_line("[boot] step 2/7: drv8301 pins + spi3 init done\r\n", .{});
 
+    // Which bits of the control registers the driver will actually hold. Write a
+    // value, read it back, and compare: a register that returns what was written
+    // accepts that bit pattern, one that returns something else rejected it or
+    // holds it as read only. This runs before the timer and the bridge start, so
+    // nothing is switching while the gate settings are being moved around.
+    {
+        const probes = [_]struct { reg: u4, value: u11, name: []const u8 }{
+            .{ .reg = 0x2, .value = 0x7FF, .name = "cr1 <- 7FF" },
+            .{ .reg = 0x2, .value = 0x000, .name = "cr1 <- 000" },
+            .{ .reg = 0x2, .value = 0x17A, .name = "cr1 <- 17A" },
+            .{ .reg = 0x3, .value = 0x7FF, .name = "cr2 <- 7FF" },
+            .{ .reg = 0x3, .value = 0x000, .name = "cr2 <- 000" },
+            .{ .reg = 0x3, .value = 0x008, .name = "cr2 <- 008" },
+        };
+        for (probes) |p| {
+            _ = drv8301_cmd.write(p.reg, p.value);
+            clocks.delay_us(50);
+            const a = drv8301_cmd.read(p.reg) orelse 0xDEAD;
+            clocks.delay_us(50);
+            const b = drv8301_cmd.read(p.reg) orelse 0xDEAD;
+            log_line("[spi] {s}: reads {X} then {X}\r\n", .{ p.name, a, b });
+        }
+    }
+
     // The analog inputs, wired the way this board's reference firmware wires
     // them. This is an ODrive v3.6 design (ODESC v4.2), and its current sensing
     // is not what the old lines here assumed: phase A has no shunt at all, PC0
