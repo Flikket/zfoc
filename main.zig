@@ -423,6 +423,18 @@ pub fn main() !void {
         log_line("[drv] quiet bus: sr1={X} sr2={X} cr1={X} cr2={X}\r\n", .{ q1, q2, q3, q4 });
     }
 
+    if (build_options.minimal) {
+        // Everything the reference build sets up around its exchange, and nothing
+        // else: no timer, no adc, no pwm. If the driver answers here, the fault is
+        // in what this firmware configures after this point, and the next step is
+        // to find which block does it.
+        log_line("[boot] minimal: stopping with only clocks, uart, gpio and spi3 up\r\n", .{});
+        while (true) {
+            clocks.delay_ms(1000);
+            _ = drv8301_cmd.transmit(0x8001);
+        }
+    }
+
     // The analog inputs, wired the way this board's reference firmware wires
     // them. This is an ODrive v3.6 design (ODESC v4.2), and its current sensing
     // is not what the old lines here assumed: phase A has no shunt at all, PC0
