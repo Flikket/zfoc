@@ -468,7 +468,13 @@ pub fn main() !void {
     // The first write is ignored often enough that the reference sends it five
     // times; do the same rather than wonder later why the gain did not take.
     for (0..5) |_| _ = drv8301_cmd.write(0x2, 0x0550); // control register 1
-    _ = drv8301_cmd.write(0x3, 0x0008); // control register 2, gain 40
+    // Only ask for gain 40 if the firmware is also scaling for 40. On this board
+    // the frames are not answered, so the chip stays at its power-on default of
+    // 10 and -Dcgain=10 is the truthful setting; writing 0x0008 anyway would
+    // leave a trap for the day the spi starts answering again.
+    if (build_options.cgain >= 20.0) {
+        _ = drv8301_cmd.write(0x3, 0x0008); // control register 2, gain 40
+    }
     clocks.delay_us(100);
     info.drv_cr1 = drv8301_cmd.read(0x2) orelse 0xDEAD;
     info.drv_cr2 = drv8301_cmd.read(0x3) orelse 0xDEAD;
