@@ -352,6 +352,8 @@ pub const Prober = struct {
     crawl_v: f32 = 0.0,
     /// Correction on top of the feed forward voltage, in volts.
     crawl_corr: f32 = 0.0,
+    /// Low passed torque axis current: the crawl regulates the mean, not the peak.
+    crawl_i_lp: f32 = 0.0,
     crawl_ramp: f32 = 0.0,
     crawl_ticks: u32 = 0,
     /// Consecutive ticks with a failed fit, so one bad cycle does not stop it.
@@ -597,7 +599,14 @@ pub const Prober = struct {
         const i_alpha = i_a;
         const i_beta = (i_a + 2.0 * i_b) * 0.5773503;
         const i_q = -@sin(angle) * i_alpha + @cos(angle) * i_beta;
-        self.crawl_i = i_q;
+        // The prober keeps pulsing while the crawl runs - three kilovolts of pulse
+        // against forty five millivolts of crawl - so the instantaneous current in
+        // any one tick is the pulse, not the torque. Regulating that reading drove
+        // the guard to nine amps at a tenth of a volt, which no winding obeys.
+        // Low pass it to the mean over a frame, which is the crawl's own current.
+        self.crawl_i_lp += 0.002 * (i_q - self.crawl_i_lp);
+        self.crawl_i = self.crawl_i_lp;
+        const i_q_mean = self.crawl_i_lp;
         // Both guards wait for the fit to have run at all, and for a run of bad
         // cycles rather than one. At boot `ok` is false because nothing has been
         // measured yet, and the very first tick latched a rotor-lost stop before
@@ -613,7 +622,7 @@ pub const Prober = struct {
                 self.crawl_bad = 0;
             }
         }
-        if (self.res.cycles > 20 and @abs(i_q) > 2.0 * cfg.crawl_amps + 0.5) {
+        if (self.res.cycles > 20 and @abs(i_q_mean) > 2.0 * cfg.crawl_amps + 0.5) {
             self.crawl_stop = 2;
             return 0.0;
         }
@@ -632,7 +641,7 @@ pub const Prober = struct {
         // winding resistance, and the loop only corrects what that estimate gets
         // wrong: a small gain on a small error, not a big gain on the whole current.
         const feed_forward = cfg.crawl_r_est * target;
-        self.crawl_corr += 0.00002 * (target - i_q);
+        self.crawl_corr += 0.00002 * (target - i_q_mean);
         self.crawl_corr = std.math.clamp(self.crawl_corr, -0.1, 0.1);
         var v = feed_forward + self.crawl_corr;
         v = std.math.clamp(v, -cfg.crawl_max_volts, cfg.crawl_max_volts);
