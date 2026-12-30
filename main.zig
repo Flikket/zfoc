@@ -2662,7 +2662,7 @@ const drv8301_cmd = packed struct(u16) {
         // split will drive the wrong half. That would leave the select idle
         // forever while every status register still reads back correct.
         mem_st(gpioc_bssr, 1 << (13 + 16)); // nSCS low: clear PC13
-        clocks.delay_us(2); // give the driver its select setup time
+        clocks.delay_us(10); // give the driver its select setup time: at 2 us the first bits of a frame still slipped
         // Both words are kept. The driver is full duplex, so the answer to a read
         // may well be in the frame that carries the command rather than in the
         // dummy after it, and taking only one of them has been a guess all along.
@@ -2670,7 +2670,7 @@ const drv8301_cmd = packed struct(u16) {
         mem_st(gpioc_bssr, 1 << 13); // nSCS high: set PC13
         mem_st(gpioc_bssr, 1 << (13 + 16)); // nSCS low
         const x = spi_transmit(0xFFFF);
-        clocks.delay_us(2); // and its hold time
+        clocks.delay_us(10); // and its hold time
         mem_st(gpioc_bssr, 1 << 13); // nSCS high
         return x;
     }
