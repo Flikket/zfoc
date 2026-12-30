@@ -310,6 +310,7 @@ pub fn main() !void {
         prober.hold_axis = @intCast(build_options.calhold);
         prober.hold_volts = build_options.calv;
     }
+    prober.cfg.min_volts = build_options.minv;
     if (build_options.cal) {
         prober.cfg.cal = true;
         // Amplitude, so the sign of calv means nothing here: a negative calv is

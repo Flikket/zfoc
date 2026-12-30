@@ -36,6 +36,11 @@ pub fn build(b: *std.Build) !void {
     // adaptation, and the inductance printed once per chord length. Answers
     // whether the first sample of a pulse is low, and where the rise stops being
     // linear, without any feedback loop arguing about it.
+    // Floor on the prober's pulse amplitude. Below the bridge's per phase knee a
+    // pulse measures the knee, not the winding; measured on the bench, 2.0 V
+    // measures nothing on two axes and 3.5 V measures all three alike.
+    const minv = b.option(f32, "minv", "prober minimum pulse amplitude in volts (default 3.0)") orelse 3.0;
+    opts.addOption(f32, "minv", minv);
     const cal = b.option(bool, "cal", "prober calibration: fixed amplitude, L per chord length") orelse false;
     opts.addOption(bool, "cal", cal);
     const calv = b.option(f32, "calv", "calibration amplitude in volts (default 2.0)") orelse 2.0;

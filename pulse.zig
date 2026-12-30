@@ -70,6 +70,22 @@ pub const Config = struct {
     max_amp: f32 = 2.0,
     /// Hard ceiling on any single axis amplitude.
     max_volts: f32 = 4.5,
+    /// Floor on any single axis amplitude, and the reason it is not lower.
+    ///
+    /// The bridge has a per phase knee, and below it a pulse measures the knee
+    /// and not the winding. Measured on the bench with adaptation off: at 2.0 V
+    /// two of the three axes report nothing at all across every chord length,
+    /// and at 3.5 V all three report 130 to 175 uH with the same shape. With
+    /// adaptation on, the loop walked the amplitude down to 1.5 V and stayed
+    /// there, so every fit was made underneath the knee - 45, 0 and 167 uH on
+    /// three identical windings, and an angle that could not move.
+    ///
+    /// The firmware sets 3.0 V, which is above the knee of every phase on this
+    /// bench and still leaves current headroom for the short pulses. It is a
+    /// parameter and not a constant because the tests model knees from 1.2 to
+    /// 2.0 V with light phases below them, and a floor above a light phase's
+    /// knee would stop the test from ever exercising a difference between axes.
+    min_volts: f32 = 1.5,
 
     /// Ticks a pulse lasts. The slope is taken from pairs of samples inside it,
     /// and there must be more than one pair: the slope falls as the current
@@ -657,7 +673,7 @@ pub const Prober = struct {
                 // neither L nor the knee is needed to steer this.
                 const eff_lo = dv * rk[k] / (1.0 - rk[k]);
                 const adjust = std.math.clamp(cfg.eff_lo_volts - eff_lo, -0.4, 0.4);
-                want[k] = std.math.clamp(self.volts_lo[k] + adjust, 1.5, cfg.max_volts);
+                want[k] = std.math.clamp(self.volts_lo[k] + adjust, cfg.min_volts, cfg.max_volts);
             } else {
                 // No conduction, or the two amplitudes came out the same: climb.
                 want[k] = @min(self.volts_lo[k] * 1.1 + 0.05, cfg.max_volts);
@@ -688,7 +704,7 @@ pub const Prober = struct {
         // loop was fighting its own aim.
         if (!cfg.cal) for (0..3) |k| {
             var v = want[k];
-            if (p_med > cfg.max_amp * 1.3) v = @max(v * 0.85, 1.5);
+            if (p_med > cfg.max_amp * 1.3) v = @max(v * 0.85, cfg.min_volts);
             self.volts_lo[k] = v;
         };
     }
