@@ -304,6 +304,10 @@ fn setup_timing() void {
     observer = hfi.Observer.init(observer_config(isr_hz));
 }
 
+/// Open loop vector state: the angle it has advanced to, and how many ticks.
+var vec_theta: f32 = 0.0;
+var vec_ticks: u32 = 0;
+
 /// Last crawl stop already reported, so a latched stop is printed once.
 var reported_stop: u8 = 0;
 
@@ -770,6 +774,19 @@ pub fn main() !void {
         const err = @atomicLoad(i32, &telemetry.err_milli, .monotonic);
         const hf_ma = @atomicLoad(u32, &telemetry.hf_ma, .monotonic);
         const ia_ma = @atomicLoad(i32, &telemetry.ia_ma, .monotonic);
+        if (build_options.vector > 0.0) {
+            // Open loop: the angle is the applied field's, not a measurement, and
+            // the travel is that many electrical cycles times the magnet pitch.
+            const cyc: u32 = vec_ticks / @as(u32, @intFromFloat(isr_hz / build_options.vector + 0.5));
+            const mm: i32 = @intFromFloat(finite(@as(f32, @floatFromInt(cyc)) * build_options.pitch, 0.0) + 0.5);
+            log_line("[vec] field {d} deg, {d} cycles, travel about {d} mm, volts {d}.{d} (open loop: no feedback)\r\n", .{
+                @as(i32, @intFromFloat(finite(vec_theta * 57.2958, 0.0))),
+                cyc,
+                mm,
+                @as(i32, @intFromFloat(build_options.vamp)),
+                @as(u32, @intFromFloat(@abs(build_options.vamp) * 100.0 + 0.5)) % 100,
+            });
+        }
         if (build_options.crawl > 0.0 and (prober.crawl_stop == 0 or prober.crawl_stop != reported_stop)) {
             // The crawl line: what it is trying to do and what actually happened.
             // stop 1 = the fit lost the rotor, 2 = the current ran away from the
@@ -1095,6 +1112,22 @@ pub fn tim1cc_handler() void {
             // three phase outputs to ground: equal means the legs are equal,
             // and a leg at 0 V or at the rail is the fault.
             set_duty(.{ 0.5, 0.5, 0.5 });
+            if (isr_ticks % telemetry_div == 0) publish_telemetry();
+            if (cm.TIM1.SR.CC4IF == 1) isr_diag.overruns +%= 1;
+            return;
+        }
+        if (build_options.vector > 0.0) {
+            // Open loop: advance the vector at a fixed electrical rate and let the
+            // carriage follow. Nothing measures where it is - the angle here is
+            // the angle of the applied field, and travel is that many cycles times
+            // the magnet pitch. It is the one way to move a coreless motor without
+            // any sensor, and it slips when the load exceeds the current.
+            vec_theta += 2.0 * std.math.pi * build_options.vector / isr_hz;
+            if (vec_theta > std.math.pi) vec_theta -= 2.0 * std.math.pi;
+            if (vec_theta < -std.math.pi) vec_theta += 2.0 * std.math.pi;
+            vec_ticks +%= 1;
+            const v_abc = pulse.angleVolts(vec_theta, build_options.vamp);
+            set_duty(hfi.svpwm(v_abc, vdc_live));
             if (isr_ticks % telemetry_div == 0) publish_telemetry();
             if (cm.TIM1.SR.CC4IF == 1) isr_diag.overruns +%= 1;
             return;

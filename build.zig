@@ -51,6 +51,20 @@ pub fn build(b: *std.Build) !void {
     // every boot reads back cr1=0 cr2=0. So the number here has to be whichever
     // gain the chip is actually running at, and that is settled by measurement,
     // not by argument: hold a vector, compare the amps with volts over ohms.
+    // Open loop vector drive: rotate the applied voltage vector at an electrical
+    // frequency and let the carriage follow it, the way a stepper follows its
+    // driver. There is no position feedback in this mode at all - that is the
+    // point, and the limitation: a coreless motor has no detent torque, so it
+    // follows only while the load stays under what the current can hold.
+    const vector_hz = b.option(f32, "vector", "open loop electrical frequency, Hz (0 = off)") orelse 0.0;
+    opts.addOption(f32, "vector", vector_hz);
+    const vamp = b.option(f32, "vamp", "open loop vector amplitude, volts (default 0.06)") orelse 0.06;
+    opts.addOption(f32, "vamp", vamp);
+    // One electrical cycle per two magnets of the track, so this is the distance
+    // the carriage moves for every full turn of the applied vector. Measure it
+    // with a ruler: the pitch of the magnets, times two.
+    const pitch = b.option(f32, "pitch", "millimetres of travel per electrical cycle (default 20)") orelse 20.0;
+    opts.addOption(f32, "pitch", pitch);
     const cgain = b.option(f32, "cgain", "current sense amplifier gain (default 40, which cr1=0x117A selects)") orelse 40.0;
     opts.addOption(f32, "cgain", cgain);
     const crawl = b.option(f32, "crawl", "crawl torque in amps along the measured angle (default 0 = off)") orelse 0.0;
