@@ -265,8 +265,7 @@ const block = struct {
 const info = struct {
     var calib_pre: ?[2]u16 = null;
     var calib_post: [2]u16 = .{ 0, 0 };
-    var drv_cmd_reply: u16 = 0;
-    var drv_sr1: u16 = 0;
+        var drv_sr1: u16 = 0;
     var drv_cr1: u16 = 0;
     var drv_cr2: u16 = 0;
     var drv_sr2: u16 = 0;
@@ -472,43 +471,10 @@ pub fn main() !void {
     clocks.delay_us(40);
     cm.GPIOB.ODR.ODR12 = 1;
     clocks.delay_ms(10);
-    // The chip does not answer the first exchanges after the enable is released: they
-    // all come back as one constant word, and real answers start a dozen frames in.
-    // Spend those frames on dummies instead of on questions.
-    for (0..12) |_| _ = drv8301_cmd.transmit(0xFFFF);
 
     // Now that the driver is enabled, ask the same questions again - both words of
     // every exchange, and which values the control registers will hold - because at
     // step 2 the chip was still off and could only answer with zeros.
-    {
-        // The four spi modes, now that the select is actually moving. The earlier
-        // sweep of these ran while it never did, so it proved nothing. Five asks per
-        // mode: one answer out of five is a marginal bus, five out of five is a mode.
-        const modes = [_]struct { cpol: u32, cpha: u32 }{
-            .{ .cpol = 0, .cpha = 0 },
-            .{ .cpol = 0, .cpha = 1 },
-            .{ .cpol = 1, .cpha = 0 },
-            .{ .cpol = 1, .cpha = 1 },
-        };
-        for (modes) |mo| {
-            var cr1 = mem_ld(spi3_base + spi_cr1);
-            cr1 &= ~@as(u32, 0b11);
-            cr1 |= (mo.cpol << 1) | mo.cpha;
-            mem_st(spi3_base + spi_cr1, cr1);
-            clocks.delay_us(50);
-            var answers: [5]u16 = .{ 0, 0, 0, 0, 0 };
-            for (0..5) |k| {
-                answers[k] = drv8301_cmd.transmit(0x8802) orelse 0xDEAD;
-                clocks.delay_us(200);
-            }
-            log_line("[spi] mode {d}{d}: sr2 {X} {X} {X} {X} {X}\r\n", .{ mo.cpol, mo.cpha, answers[0], answers[1], answers[2], answers[3], answers[4] });
-        }
-        var cr1 = mem_ld(spi3_base + spi_cr1);
-        cr1 &= ~@as(u32, 0b11);
-        cr1 |= 0b01; // back to cpol 0, cpha 1
-        mem_st(spi3_base + spi_cr1, cr1);
-    }
-
     info.drv_sr1 = drv8301_cmd.read(0x0) orelse 0xDEAD; // status register 1
     info.drv_sr2 = drv8301_cmd.read(0x1) orelse 0xDEAD; // status register 2
 
@@ -535,15 +501,8 @@ pub fn main() !void {
         _ = drv8301_cmd.write(0x3, 0x008); // control register 2, same as the working build
     }
     clocks.delay_us(100);
-    // Read each register twice and print both. The driver answers a read in the
-    // frame after the command, and whether that is one frame or two is cheaper to
-    // measure than to assume: if the first answer is noise and the second is the
-    // value written above, the reads have simply been off by a frame all along.
-    const c1a = drv8301_cmd.read(0x2) orelse 0xDEAD;
     info.drv_cr1 = drv8301_cmd.read(0x2) orelse 0xDEAD;
-    const c2a = drv8301_cmd.read(0x3) orelse 0xDEAD;
     info.drv_cr2 = drv8301_cmd.read(0x3) orelse 0xDEAD;
-    log_line("[boot] drv8301 cr1 {X} then {X}, cr2 {X} then {X} (wrote 117A and 1808)\r\n", .{ c1a, info.drv_cr1, c2a, info.drv_cr2 });
     log_line("[boot] drv8301 sr1={X} sr2={X} cr1={X} cr2={X} (DEAD = spi timeout)\r\n", .{ info.drv_sr1, info.drv_sr2, info.drv_cr1, info.drv_cr2 });
 
     // The amplifiers only settle once the driver is on and the phases are
@@ -2663,10 +2622,7 @@ const drv8301_cmd = packed struct(u16) {
         // forever while every status register still reads back correct.
         mem_st(gpioc_bssr, 1 << (13 + 16)); // nSCS low: clear PC13
         clocks.delay_us(10); // give the driver its select setup time: at 2 us the first bits of a frame still slipped
-        // Both words are kept. The driver is full duplex, so the answer to a read
-        // may well be in the frame that carries the command rather than in the
-        // dummy after it, and taking only one of them has been a guess all along.
-        info.drv_cmd_reply = spi_transmit(frame) orelse 0xDEAD;
+        _ = spi_transmit(frame);
         mem_st(gpioc_bssr, 1 << 13); // nSCS high: set PC13
         mem_st(gpioc_bssr, 1 << (13 + 16)); // nSCS low
         const x = spi_transmit(0xFFFF);
