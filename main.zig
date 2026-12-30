@@ -2561,28 +2561,31 @@ const drv8301_cmd = packed struct(u16) {
 
     /// A write: one frame, the response is ignored (the DRV answers a frame
     /// late, so the response to a write is the previous operation's).
-    fn write(addr: u4, data: u11) ?u16 {
+    /// One DRV8301 exchange, as the reference driver does it: the frame, then a
+    /// dummy 0xFFFF to clock the answer out, because the chip shifts its reply
+    /// into the frame *after* the one that asked.
+    ///
+    /// This is what worked on this board. The read below was rewritten to send
+    /// the command twice, which is just as plausible on paper and returns zero
+    /// on this chip: every boot then reported cr1=0 cr2=0 and the gain written
+    /// to cr2 never took, so the amplifiers sat at the power-on default of 10
+    /// while everything downstream was scaled for 40.
+    fn transmit(frame: u16) ?u16 {
         cm.GPIOC.BSRR.BR13 = 1; // nSCS low
-        const r = spi_transmit((@as(u16, addr) << 11) | data);
+        _ = spi_transmit(frame);
         cm.GPIOC.BSRR.BS13 = 1; // nSCS high
-        return r;
+        cm.GPIOC.BSRR.BR13 = 1; // nSCS low
+        const x = spi_transmit(0xFFFF);
+        cm.GPIOC.BSRR.BS13 = 1; // nSCS high
+        return x;
     }
 
-    /// A read: the command twice, and the answer is in the *second* response.
-    /// The DRV8301 shifts out the result one frame after the command, and the
-    /// old code sent 0xFFFF - which is a write to address 31 - as that second
-    /// frame and read its answer. It got a clean zero, which was then called a
-    /// dead SPI. The board's reference driver re-sends the command for the same
-    /// reason. The two frames are 1 us apart, as there.
+    fn write(addr: u4, data: u11) ?u16 {
+        return transmit((@as(u16, addr) << 11) | data);
+    }
+
     fn read(addr: u4) ?u16 {
-        const cmd: u16 = 0x8000 | (@as(u16, addr) << 11);
-        cm.GPIOC.BSRR.BR13 = 1;
-        _ = spi_transmit(cmd);
-        cm.GPIOC.BSRR.BS13 = 1;
-        cm.GPIOC.BSRR.BR13 = 1;
-        const r = spi_transmit(cmd);
-        cm.GPIOC.BSRR.BS13 = 1;
-        return r;
+        return transmit(0x8000 | (@as(u16, addr) << 11));
     }
 };
 
