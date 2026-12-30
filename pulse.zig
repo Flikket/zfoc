@@ -151,9 +151,10 @@ pub const Config = struct {
     /// there is nothing to catch a lost rotor except these three limits.
     crawl_amps: f32 = 0.0,
     /// Hard stop, in ticks at 40 kHz. Twenty seconds.
-    crawl_max_ticks: u32 = 800_000,
-    /// Volts of headroom the crawl may use on top of the pulses.
-    crawl_max_volts: f32 = 1.5,
+    crawl_max_ticks: u32 = 400_000, // twenty seconds at the 20 kHz tick rate
+    /// Volts the crawl may use. A winding here is a fraction of an ohm, so half a
+    /// volt is already a couple of amps: the clamp is a safety limit, not headroom.
+    crawl_max_volts: f32 = 0.5,
 };
 
 /// Chord lengths the calibration mode reports separately.
@@ -611,14 +612,17 @@ pub const Prober = struct {
         }
         if (self.crawl_ramp < 1.0) self.crawl_ramp = @min(self.crawl_ramp + 1.0 / 20_000.0, 1.0);
         const target = cfg.crawl_amps * self.crawl_ramp;
-        // The resistance is about one ohm on this motor, so a volt per amp is
-        // the right order and the clamp keeps a wrong estimate from doing harm.
-        // The gain is per tick and there are about 576 of them in a frame, so the
-        // old 0.02 integrated eleven volts of correction per frame: the clamp was
-        // reached within the ramp and the loop was a relay that overshot to the
-        // current limit. 0.0002 gives about 0.1 V per frame per amp of error,
-        // which settles in a few frames.
-        var v = self.crawl_v + 0.0002 * (target - i_q);
+        // The resistance is well under an ohm on this motor, so this loop needs
+        // small voltages and the clamp is what keeps a wrong estimate harmless.
+        // The gain is per tick and there are about 576 in a frame: 0.0008 gives
+        // roughly 0.46 V per frame per amp of error, which settles in a few frames
+        // without turning the loop into a relay that jumps to the clamp.
+        //
+        // It was 0.0002 while the current was being read four times too large,
+        // which made the same physical error look four times bigger and the loop
+        // four times faster than it now is. Scaling it with the measurement keeps
+        // the response the bench was tuned to.
+        var v = self.crawl_v + 0.0008 * (target - i_q);
         v = std.math.clamp(v, -cfg.crawl_max_volts, cfg.crawl_max_volts);
         self.crawl_v = v;
         return v;
