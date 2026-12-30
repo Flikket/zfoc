@@ -312,6 +312,7 @@ pub fn main() !void {
     }
     prober.cfg.min_volts = build_options.minv;
     prober.cfg.gap_ticks = build_options.gap;
+    prober.cfg.crawl_amps = build_options.crawl;
     if (build_options.cal) {
         prober.cfg.cal = true;
         // Amplitude, so the sign of calv means nothing here: a negative calv is
@@ -732,6 +733,23 @@ pub fn main() !void {
         const err = @atomicLoad(i32, &telemetry.err_milli, .monotonic);
         const hf_ma = @atomicLoad(u32, &telemetry.hf_ma, .monotonic);
         const ia_ma = @atomicLoad(i32, &telemetry.ia_ma, .monotonic);
+        if (build_options.crawl > 0.0) {
+            // The crawl line: what it is trying to do and what actually happened.
+            // stop 1 = the fit lost the rotor, 2 = the current ran away from the
+            // target, 3 = the twenty second budget ran out.
+            const r2 = prober.res;
+            const a_deg: u32 = @intFromFloat(finite(r2.axis * 57.2958, 0.0) + 0.5);
+            log_line("[crawl] angle {d} deg, iq {d} mA of {d}, volts {d}.{d}, ramp {d}%, stop {d}, ticks {d}\r\n", .{
+                a_deg,
+                @as(i32, @intFromFloat(finite(prober.crawl_i * 1000.0, 0.0))),
+                @as(u32, @intFromFloat(finite(build_options.crawl * 1000.0, 0.0) + 0.5)),
+                @as(i32, @intFromFloat(finite(prober.crawl_v, 0.0))),
+                @as(u32, @intFromFloat(@abs(finite(prober.crawl_v, 0.0)) * 10.0 + 0.5)) % 10,
+                @as(u32, @intFromFloat(finite(prober.crawl_ramp * 100.0, 0.0) + 0.5)),
+                prober.crawl_stop,
+                prober.crawl_ticks,
+            });
+        }
         if (build_options.calhold >= 0) {
             // The three currents with a steady vector along one axis. A star load
             // driven along A must read about I, -I/2, -I/2. A leg whose high side

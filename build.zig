@@ -42,6 +42,12 @@ pub fn build(b: *std.Build) !void {
     // Ticks of zero volts between pulses. The pulses carry about 0.6 A on average
     // at three volts, which is a brake you can feel with your hand on the
     // carriage; a longer gap trades measurement rate for drag.
+    // Crawl: drive a small torque vector along the measured angle. The first
+    // mode in which the prober moves the motor instead of measuring it, so it is
+    // off unless asked for, with a current limit, a voltage clamp, an abort when
+    // the fit loses the rotor, and a twenty second stop.
+    const crawl = b.option(f32, "crawl", "crawl torque in amps along the measured angle (default 0 = off)") orelse 0.0;
+    opts.addOption(f32, "crawl", crawl);
     const gap = b.option(u32, "gap", "prober gap ticks between pulses (default 44)") orelse 44;
     opts.addOption(u32, "gap", gap);
     const minv = b.option(f32, "minv", "prober minimum pulse amplitude in volts (default 3.0)") orelse 3.0;

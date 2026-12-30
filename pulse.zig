@@ -139,6 +139,21 @@ pub const Config = struct {
     /// is clean.
     cal: bool = false,
     cal_volts: f32 = 2.0,
+
+    /// Crawl: a small torque vector, in amps, driven along the measured angle
+    /// rotated 90 degrees. Zero switches it off, which is the default and the
+    /// only reason the tests are unaffected.
+    ///
+    /// This is the first time the prober does something other than measure. It
+    /// is deliberately timid: the current is ramped in, the voltage that drives
+    /// it is clamped, and the whole thing stops if the fit loses the rotor, if
+    /// the current runs away, or after `crawl_max_ticks`. Without an encoder
+    /// there is nothing to catch a lost rotor except these three limits.
+    crawl_amps: f32 = 0.0,
+    /// Hard stop, in ticks at 40 kHz. Twenty seconds.
+    crawl_max_ticks: u32 = 800_000,
+    /// Volts of headroom the crawl may use on top of the pulses.
+    crawl_max_volts: f32 = 1.5,
 };
 
 /// Chord lengths the calibration mode reports separately.
@@ -192,6 +207,15 @@ pub const Result = struct {
 };
 
 /// Voltage vector along phase `k`, of amplitude `v` (line to neutral).
+/// Phase voltages for a vector at `angle` radians in the stationary frame,
+/// amplitude `v` volts. The crawl mode demands torque, which is this vector
+/// rotated 90 degrees from the one the inductance was measured along.
+pub fn angleVolts(angle: f32, v: f32) vec3 {
+    const ca = @cos(angle) * v;
+    const sb = @sin(angle) * v;
+    return .{ ca, -0.5 * ca + 0.8660254 * sb, -0.5 * ca - 0.8660254 * sb };
+}
+
 pub fn axisVolts(k: usize, v: f32) vec3 {
     return switch (k) {
         0 => vec3{ v, -0.5 * v, -0.5 * v },
@@ -318,6 +342,14 @@ pub const Prober = struct {
     s_ib: [2]f32 = .{ 0.0, 0.0 },
     /// Amplitude of the small pulse, adapted per axis between cycles.
     volts_lo: [3]f32 = .{ 0.0, 0.0, 0.0 },
+    /// Crawl state: voltage applied last tick, ramp 0..1, ticks spent crawling.
+    crawl_v: f32 = 0.0,
+    crawl_ramp: f32 = 0.0,
+    crawl_ticks: u32 = 0,
+    /// Set when a limit stopped the crawl: 1 rotor lost, 2 overcurrent, 3 time.
+    crawl_stop: u8 = 0,
+    /// Measured torque axis current and applied volts, for the log.
+    crawl_i: f32 = 0.0,
     /// Calibration only: steepest chord slope per axis, chord length, amplitude.
     cal_best: [3][cal_spans][2]f32 = .{
         .{ .{ 0.0, 0.0 } } ** cal_spans,
@@ -523,7 +555,51 @@ pub const Prober = struct {
         self.tick +%= 1;
 
         if (in_on) return axisVolts(axis, sign * volts);
+
+        const cv = self.crawl(ia, ib);
+        if (cv != 0.0) return angleVolts(self.res.axis + std.math.pi / 2.0, cv);
         return vec3{ 0.0, 0.0, 0.0 };
+    }
+
+    /// Volts for the crawl, zero when it is off or has been stopped.
+    ///
+    /// One P step on the torque axis current, with the target ramped so the
+    /// carriage does not lurch, and three ways out: the fit stops saying `ok`,
+    /// the current passes twice the target, or the tick budget runs out. The
+    /// first two clear the target so the mode cannot restart itself on the next
+    /// tick and fight whatever went wrong.
+    fn crawl(self: *Prober, ia: f32, ib: f32) f32 {
+        const cfg = self.cfg;
+        if (cfg.crawl_amps <= 0.0 or self.crawl_stop != 0) return 0.0;
+        if (self.crawl_ticks >= cfg.crawl_max_ticks) {
+            self.crawl_stop = 3;
+            return 0.0;
+        }
+        self.crawl_ticks += 1;
+        // The three phase currents. Phase A has no channel, so it is the sum.
+        const i_a = -(ia + ib);
+        const i_b = ia;
+        const angle = self.res.axis + std.math.pi / 2.0;
+        const i_alpha = i_a;
+        const i_beta = (i_a + 2.0 * i_b) * 0.5773503;
+        const i_q = -@sin(angle) * i_alpha + @cos(angle) * i_beta;
+        self.crawl_i = i_q;
+        if (!self.res.ok[0] and !self.res.ok[1] and !self.res.ok[2]) {
+            self.crawl_stop = 1;
+            return 0.0;
+        }
+        if (@abs(i_q) > 2.0 * cfg.crawl_amps + 0.5) {
+            self.crawl_stop = 2;
+            return 0.0;
+        }
+        if (self.crawl_ramp < 1.0) self.crawl_ramp = @min(self.crawl_ramp + 1.0 / 20_000.0, 1.0);
+        const target = cfg.crawl_amps * self.crawl_ramp;
+        // The resistance is about one ohm on this motor, so a volt per amp is
+        // the right order and the clamp keeps a wrong estimate from doing harm.
+        var v = self.crawl_v + 0.02 * (target - i_q);
+        v = std.math.clamp(v, -cfg.crawl_max_volts, cfg.crawl_max_volts);
+        self.crawl_v = v;
+        return v;
     }
 
     fn compute(self: *Prober) void {
