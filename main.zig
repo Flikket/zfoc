@@ -405,6 +405,24 @@ pub fn main() !void {
     spi_init(cm.SPI3);
     log_line("[boot] step 2/7: drv8301 pins + spi3 init done\r\n", .{});
 
+    // The reference build talks to the driver here, with nothing else running:
+    // its spi_init, its enable, two writes and then its reads all happen before
+    // the pwm and the adc are touched. This firmware has been doing it at step 5,
+    // with the bridge already switching at half duty, and it has never had an
+    // answer. Same pins, same mode, same frames - the one thing still different
+    // is that this exchange has never been tried on a quiet bus.
+    {
+        cm.GPIOB.ODR.ODR12 = 1;
+        clocks.delay_ms(2);
+        _ = drv8301_cmd.transmit(0x117A); // write cr1
+        _ = drv8301_cmd.transmit(0x1808); // write cr2
+        const q1 = drv8301_cmd.transmit(0x8001) orelse 0xDEAD; // read sr1
+        const q2 = drv8301_cmd.transmit(0x8802) orelse 0xDEAD; // read sr2
+        const q3 = drv8301_cmd.transmit(0x9003) orelse 0xDEAD; // read cr1
+        const q4 = drv8301_cmd.transmit(0x9804) orelse 0xDEAD; // read cr2
+        log_line("[drv] quiet bus: sr1={X} sr2={X} cr1={X} cr2={X}\r\n", .{ q1, q2, q3, q4 });
+    }
+
     // The analog inputs, wired the way this board's reference firmware wires
     // them. This is an ODrive v3.6 design (ODESC v4.2), and its current sensing
     // is not what the old lines here assumed: phase A has no shunt at all, PC0
