@@ -151,6 +151,8 @@ const telemetry = struct {
     var raw_a: u32 = 0;
     var raw_b: u32 = 0;
     var ccr_a: u32 = 0;
+    var ccr_b: u32 = 0;
+    var ccr_c: u32 = 0;
     /// Peak to peak of CCR1 over one telemetry block. `ccr` alone is sampled at
     /// exactly the same point of the injection period every time (the block
     /// length is an exact multiple of the injection period), so a working
@@ -191,6 +193,8 @@ const isr_diag = struct {
     var raw_c: u16 = 0;
     var vbus: f32 = 0.0;
     var ccr_a: u16 = 0;
+    var ccr_b: u16 = 0;
+    var ccr_c: u16 = 0;
     var ccr_min: u16 = 0xFFFF;
     var ccr_max: u16 = 0;
     var nfault: u32 = 1;
@@ -728,12 +732,16 @@ pub fn main() !void {
             // driven along A must read about I, -I/2, -I/2. A leg whose high side
             // never turns on reads zero on its own axis instead.
             const ib_ma_ = @atomicLoad(i32, &telemetry.ib_ma, .monotonic);
-            log_line("[hold] axis {d} at {d} mV: currents A/B/C {d}/{d}/{d} mA\r\n", .{
+            log_line("[hold] axis {d} at {d} mV: currents A/B/C {d}/{d}/{d} mA, ccr {d}/{d}/{d} of {d}\r\n", .{
                 build_options.calhold,
                 @as(u32, @intFromFloat(finite(build_options.calv * 1000.0, 0.0) + 0.5)),
                 ia_ma,
                 ib_ma_,
                 -(ia_ma + ib_ma_),
+                @atomicLoad(u32, &telemetry.ccr_a, .monotonic),
+                @atomicLoad(u32, &telemetry.ccr_b, .monotonic),
+                @atomicLoad(u32, &telemetry.ccr_c, .monotonic),
+                pwm_arr,
             });
         }
         const ib_ma = @atomicLoad(i32, &telemetry.ib_ma, .monotonic);
@@ -1084,6 +1092,8 @@ fn publish_telemetry() void {
     @atomicStore(u32, &telemetry.raw_a, isr_diag.raw_a, .monotonic);
     @atomicStore(u32, &telemetry.raw_b, isr_diag.raw_b, .monotonic);
     @atomicStore(u32, &telemetry.ccr_a, isr_diag.ccr_a, .monotonic);
+    @atomicStore(u32, &telemetry.ccr_b, isr_diag.ccr_b, .monotonic);
+    @atomicStore(u32, &telemetry.ccr_c, isr_diag.ccr_c, .monotonic);
     const ccr_pp = if (isr_diag.ccr_max > isr_diag.ccr_min)
         isr_diag.ccr_max - isr_diag.ccr_min
     else
@@ -1198,6 +1208,8 @@ fn set_duty(duties: hfi.vec3) void {
     mem_st(tim1_base + tim1_ccr2, b);
     mem_st(tim1_base + tim1_ccr3, c);
     isr_diag.ccr_a = a;
+    isr_diag.ccr_b = b;
+    isr_diag.ccr_c = c;
     isr_diag.ccr_min = @min(isr_diag.ccr_min, a);
     isr_diag.ccr_max = @max(isr_diag.ccr_max, a);
 }
