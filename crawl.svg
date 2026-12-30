@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="540" font-family="monospace">
+<rect width="900" height="540" fill="#fff"/>
+<line x1="70" y1="300" x2="850" y2="300" stroke="#eee"/>
+<text x="62" y="304" font-size="11" text-anchor="end" fill="#666">0</text>
+<line x1="70" y1="267" x2="850" y2="267" stroke="#eee"/>
+<text x="62" y="271" font-size="11" text-anchor="end" fill="#666">15</text>
+<line x1="70" y1="233" x2="850" y2="233" stroke="#eee"/>
+<text x="62" y="237" font-size="11" text-anchor="end" fill="#666">30</text>
+<line x1="70" y1="200" x2="850" y2="200" stroke="#eee"/>
+<text x="62" y="204" font-size="11" text-anchor="end" fill="#666">45</text>
+<line x1="70" y1="167" x2="850" y2="167" stroke="#eee"/>
+<text x="62" y="171" font-size="11" text-anchor="end" fill="#666">60</text>
+<line x1="70" y1="133" x2="850" y2="133" stroke="#eee"/>
+<text x="62" y="137" font-size="11" text-anchor="end" fill="#666">75</text>
+<line x1="70" y1="100" x2="850" y2="100" stroke="#eee"/>
+<text x="62" y="104" font-size="11" text-anchor="end" fill="#666">90</text>
+<line x1="70" y1="520" x2="850" y2="520" stroke="#f4f4f4"/>
+<text x="62" y="524" font-size="11" text-anchor="end" fill="#999">0</text>
+<line x1="70" y1="480" x2="850" y2="480" stroke="#f4f4f4"/>
+<text x="62" y="484" font-size="11" text-anchor="end" fill="#999">250</text>
+<line x1="70" y1="440" x2="850" y2="440" stroke="#f4f4f4"/>
+<text x="62" y="444" font-size="11" text-anchor="end" fill="#999">500</text>
+<line x1="70" y1="400" x2="850" y2="400" stroke="#f4f4f4"/>
+<text x="62" y="404" font-size="11" text-anchor="end" fill="#999">750</text>
+<line x1="70" y1="360" x2="850" y2="360" stroke="#f4f4f4"/>
+<text x="62" y="364" font-size="11" text-anchor="end" fill="#999">1000</text>
+<polyline points="70.0,146.7 167.5,148.9 265.0,151.1 362.5,162.2 460.0,175.6 557.5,175.6 655.0,166.7 752.5,166.7 850.0,160.0" fill="none" stroke="#9467bd" stroke-width="2.5" />
+<polyline points="70.0,145.8 167.5,155.1 265.0,159.6 362.5,162.7 460.0,160.4 557.5,175.1 655.0,158.0 752.5,166.7 850.0,155.8" fill="none" stroke="#2ca02c" stroke-width="2" stroke-dasharray="6 4"/>
+<polyline points="70.0,388.5 167.5,418.4 265.0,400.2 362.5,438.4 460.0,407.8 557.5,402.1 655.0,469.8 752.5,411.0 850.0,446.1" fill="none" stroke="#d62728" stroke-width="1.8" />
+<text x="80" y="30" font-size="13" fill="#111">angle: crawl torque axis (purple, solid) and [ind] saliency axis (green, dashed), degrees</text>
+<text x="80" y="50" font-size="12" fill="#555">they agree within 4 deg at every pass; the carriage was rolled throughout</text>
+<text x="80" y="370" font-size="13" fill="#111">iq, mA (red), target 500</text>
+<line x1="70" y1="440" x2="850" y2="440" stroke="#d62728" stroke-dasharray="4 4"/>
+<text x="80" y="395" font-size="11" fill="#666">nine passes, each 20 s of crawl, stop 0, about 0.05-0.1 V applied</text>
+</svg>
