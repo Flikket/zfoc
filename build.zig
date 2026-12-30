@@ -51,13 +51,6 @@ pub fn build(b: *std.Build) !void {
     // every boot reads back cr1=0 cr2=0. So the number here has to be whichever
     // gain the chip is actually running at, and that is settled by measurement,
     // not by argument: hold a vector, compare the amps with volts over ohms.
-    // Bring the chip up and stop, doing nothing else. The board's own firmware
-    // reaches the driver with barely more than clocks, uart, gpio and spi3 set up,
-    // and everything here past this point - timer, adc, dma - is the only thing
-    // this firmware does that it does not. -Dminimal tells us which side of that
-    // line the fault is on.
-    const minimal_mode = b.option(bool, "minimal", "stop after the drv8301 exchange") orelse false;
-    opts.addOption(bool, "minimal", minimal_mode);
     const cgain = b.option(f32, "cgain", "current sense amplifier gain (default 40, which cr1=0x117A selects)") orelse 40.0;
     opts.addOption(f32, "cgain", cgain);
     const crawl = b.option(f32, "crawl", "crawl torque in amps along the measured angle (default 0 = off)") orelse 0.0;

@@ -120,7 +120,6 @@ const banner_period: u32 = 600;
 // ---------------------------------------------------------------------------
 
 const pulse = @import("pulse.zig");
-const refdrv = @import("refdrv.zig");
 
 var observer: hfi.Observer = undefined;
 /// Standstill inductance prober, used instead of the observer's carrier when
@@ -363,18 +362,6 @@ pub fn main() !void {
     cm.RCC.APB2ENR.ADC3EN = 1;
     log_line("[boot] step 1/7: clocks + uart done\r\n", .{});
 
-    // The oracle: the board's own firmware, copied in unchanged, run before any of
-    // this repository's pin or spi code has touched anything. Same binary, same
-    // board, same moment - so whatever it sees and we do not is a difference in
-    // code that can be bisected, not a difference in hardware that cannot.
-    {
-        const r = refdrv.read();
-        log_line("[ref] oracle: sr1={X} sr2={X} cr1={X} cr2={X} fail={d}\r\n", .{ r[0], r[1], r[2], r[3], refdrv.fail });
-        const mm = refdrv.mismatch();
-        log_line("[ref] struct vs raw: cr1 {X}/{X}, sr {X}/{X}, bsrr {X}/{X}\r\n", .{ mm[0], mm[1], mm[2], mm[3], mm[4], mm[5] });
-    }
-
-
     // ADC clock: the register map has no ADCPRE field, so set it raw.
     // ADCPRE = /4 -> 10.5 MHz (the ADC is specified up to 36 MHz).
     const rcc_cfgr: *volatile u32 = @ptrFromInt(0x40023808);
@@ -417,59 +404,6 @@ pub fn main() !void {
     cm.GPIOC.ODR.ODR13 = 1;
     spi_init(cm.SPI3);
     log_line("[boot] step 2/7: drv8301 pins + spi3 init done\r\n", .{});
-
-    // Read back what the pin and peripheral configuration actually landed as. The
-    // call sequence matches the board's own firmware line for line, so if the wires
-    // are right and the driver is still silent, the remaining explanation is that
-    // the field offsets used here do not point where the names say. Expected for
-    // PC10/11/12 at alternate function 6 and PC13 as output, with the select high:
-    //   moder 04A00000, afrh 00066600, ospeedr 00003F00, odr 00002000
-    {
-        const moder: u32 = @bitCast(cm.GPIOC.MODER.*);
-        const afrh: u32 = @bitCast(cm.GPIOC.AFRH.*);
-        const ospd: u32 = @bitCast(cm.GPIOC.OSPEEDR.*);
-        const odr: u32 = @bitCast(cm.GPIOC.ODR.*);
-        log_line("[pins] moder={X} afrh={X} ospeedr={X} odr={X}\r\n", .{ moder, afrh, ospd, odr });
-        const cr1: u32 = mem_ld(spi3_base + spi_cr1);
-        const cr2: u32 = mem_ld(spi3_base + 0x04);
-        const apb1: u32 = @bitCast(cm.RCC.APB1ENR.*);
-        log_line("[pins] spi3 cr1={X} cr2={X} (want SPE=bit6, MSTR=bit2, SSM=bit9, SSI=bit8, BR=111) apb1enr={X}\r\n", .{ cr1, cr2, apb1 });
-    }
-
-    // The reference build talks to the driver here, with nothing else running:
-    // its spi_init, its enable, two writes and then its reads all happen before
-    // the pwm and the adc are touched. This firmware has been doing it at step 5,
-    // with the bridge already switching at half duty, and it has never had an
-    // answer. Same pins, same mode, same frames - the one thing still different
-    // is that this exchange has never been tried on a quiet bus.
-    {
-        cm.GPIOB.ODR.ODR12 = 1;
-        clocks.delay_ms(2);
-        _ = drv8301_cmd.transmit(0x117A); // write cr1
-        _ = drv8301_cmd.transmit(0x1808); // write cr2
-        const q1 = drv8301_cmd.transmit(0x8001) orelse 0xDEAD; // read sr1
-        const q2 = drv8301_cmd.transmit(0x8802) orelse 0xDEAD; // read sr2
-        const q3 = drv8301_cmd.transmit(0x9003) orelse 0xDEAD; // read cr1
-        const q4 = drv8301_cmd.transmit(0x9804) orelse 0xDEAD; // read cr2
-        log_line("[drv] quiet bus: sr1={X} sr2={X} cr1={X} cr2={X}\r\n", .{ q1, q2, q3, q4 });
-        // nFAULT is an open drain output the driver pulls low on any fault, so it
-        // is the one thing about the chip that can be read without the spi working:
-        // low means the chip is powered, running and unhappy; high means either it
-        // is healthy or it is not driving the pin at all.
-        log_line("[drv] nfault (PD2) = {d}\r\n", .{cm.GPIOD.IDR.IDR2});
-    }
-
-    if (build_options.minimal) {
-        // Everything the reference build sets up around its exchange, and nothing
-        // else: no timer, no adc, no pwm. If the driver answers here, the fault is
-        // in what this firmware configures after this point, and the next step is
-        // to find which block does it.
-        log_line("[boot] minimal: stopping with only clocks, uart, gpio and spi3 up\r\n", .{});
-        while (true) {
-            clocks.delay_ms(1000);
-            _ = drv8301_cmd.transmit(0x8001);
-        }
-    }
 
     // The analog inputs, wired the way this board's reference firmware wires
     // them. This is an ODrive v3.6 design (ODESC v4.2), and its current sensing
@@ -557,154 +491,16 @@ pub fn main() !void {
     // data 0x17A. The working build's CR2 frame 0x1808 carries data 0x008, which is
     // what this firmware already writes, so the registers differ in CR1 alone.
     for (0..5) |_| _ = drv8301_cmd.write(0x2, 0x17A); // control register 1
-    // Only ask for gain 40 if the firmware is also scaling for 40. On this board
-    // the frames are not answered, so the chip stays at its power-on default of
-    // 10 and -Dcgain=10 is the truthful setting; writing 0x0008 anyway would
-    // leave a trap for the day the spi starts answering again.
+    // Only ask for gain 40 if the firmware is also scaling for 40, so the two can
+    // never drift apart: the amplifier gain lives in cr2 bit 3 and nothing else in
+    // this firmware reads it.
     if (build_options.cgain >= 20.0) {
         _ = drv8301_cmd.write(0x3, 0x008); // control register 2, same as the working build
     }
     clocks.delay_us(100);
     info.drv_cr1 = drv8301_cmd.read(0x2) orelse 0xDEAD;
     info.drv_cr2 = drv8301_cmd.read(0x3) orelse 0xDEAD;
-    log_line("[boot] drv8301 sr1={X} sr2={X} cr1={X} cr2={X} (DEAD = spi timeout, want cr1=550 cr2=8)\r\n", .{ info.drv_sr1, info.drv_sr2, info.drv_cr1, info.drv_cr2 });
-
-    // The sequence the board's own firmware runs, in its order: enable, wait, two
-    // writes, and only then read. It printed sr1=0 sr2=0x801 cr1=0x117A cr2=0x1808
-    // on this same board, so if this pass prints the same numbers the difference
-    // was never the wiring or the frames, it was what this firmware did before.
-    {
-        cm.GPIOB.ODR.ODR12 = 1;
-        clocks.delay_ms(2);
-        _ = drv8301_cmd.transmit(0x117A); // write cr1
-        _ = drv8301_cmd.transmit(0x1808); // write cr2
-        const r1 = drv8301_cmd.transmit(0x8001) orelse 0xDEAD; // read sr1
-        const r2 = drv8301_cmd.transmit(0x8802) orelse 0xDEAD; // read sr2
-        const r3 = drv8301_cmd.transmit(0x9003) orelse 0xDEAD; // read cr1
-        const r4 = drv8301_cmd.transmit(0x9804) orelse 0xDEAD; // read cr2
-        log_line("[drv] retry as the reference build: sr1={X} sr2={X} cr1={X} cr2={X}\r\n", .{ r1, r2, r3, r4 });
-    }
-
-    // By hand, with the peripheral out of the picture entirely.
-    {
-        const a = bitbang_2words(0x8000, 0xFFFF, false); // read sr1, sample early
-        const b = bitbang_2words(0x8000, 0xFFFF, true); // read sr1, sample late
-        const c = bitbang_2words(0x8800, 0xFFFF, true); // read sr2, sample late
-        log_line("[bb] sr1 early {X} late {X}, sr2 late {X} (0/FFFF = wire or chip, anything else = the controller)\r\n", .{ a[1], b[1], c[1] });
-        log_line("[bb] raw: sr1 early {X}/{X} late {X}/{X}\r\n", .{ a[0], a[1], b[0], b[1] });
-    }
-
-    // All four SPI modes, one after another, each reading status register 1.
-    // A chip that is alive but sampled on the wrong clock edge returns the same
-    // code for every frame - zeros on one edge, ones on the other - which is
-    // exactly what every log so far has shown. This says which edge is his,
-    // instead of another round of guessing.
-    {
-        const modes = [_]struct { cpol: u32, cpha: u32 }{
-            .{ .cpol = 0, .cpha = 0 },
-            .{ .cpol = 0, .cpha = 1 },
-            .{ .cpol = 1, .cpha = 0 },
-            .{ .cpol = 1, .cpha = 1 },
-        };
-        for (modes) |mo| {
-            var cr1 = mem_ld(spi3_base + spi_cr1);
-            cr1 &= ~(@as(u32, 0b11));
-            cr1 |= (mo.cpol << 1) | mo.cpha;
-            mem_st(spi3_base + spi_cr1, cr1);
-            clocks.delay_us(20);
-            const a = drv8301_cmd.transmit(0x8000) orelse 0xDEAD;
-            const b = drv8301_cmd.transmit(0x8800) orelse 0xDEAD;
-            const c = drv8301_cmd.transmit(0x9000) orelse 0xDEAD;
-            log_line("[spi] mode cpol={d} cpha={d}: sr1 {X}, sr2 {X}, cr1 {X}\r\n", .{ mo.cpol, mo.cpha, a, b, c });
-        }
-        var cr1 = mem_ld(spi3_base + spi_cr1);
-        cr1 &= ~(@as(u32, 0b11));
-        cr1 |= 0b01; // back to cpol 0, cpha 1
-        mem_st(spi3_base + spi_cr1, cr1);
-    }
-
-    // Idle frames: whatever the chip put on the wire, eight clocks of 0xFFFF in
-    // a row will shift it out and leave no doubt about whether MISO ever moves.
-    for (0..8) |_| _ = drv8301_cmd.transmit(0xFFFF);
-    log_line("[spi] spi3 cr1={X} sr={X} (MODF=bit5, OVR=bit6, BSY=bit7, RXNE=bit0, TXE=bit1)\r\n", .{
-        mem_ld(spi3_base + spi_cr1),
-        mem_ld(spi3_base + spi_sr),
-    });
-    for (0..spi_n) |i| {
-        log_line("[spi] {d}: tx {X} rx {X} sr {X}\r\n", .{ i, spi_log[i][0], spi_log[i][1], spi_log[i][2] });
-    }
-    // Which pin is the driver actually talking on. SPI3 can sit on PC10/11/12 or
-    // on PB3/4/5, and this board is a clone of one that is documented both ways.
-    // A pin connected to a chip's output does not follow a pull-up or a pull-down;
-    // a pin that follows both is connected to nothing. That is a pinout test with
-    // no instrument.
-    {
-        const trials = [_]struct { up: u32, down: u32, name: []const u8 }{
-            .{ .up = 0, .down = 0, .name = "PB3 " },
-            .{ .up = 0, .down = 0, .name = "PB4 " },
-            .{ .up = 0, .down = 0, .name = "PB5 " },
-            .{ .up = 0, .down = 0, .name = "PC11" },
-        };
-        var res = trials;
-        {
-            const r = pinTrial(cm.GPIOB, 3);
-            res[0].up = r[0]; res[0].down = r[1];
-            const r4 = pinTrial(cm.GPIOB, 4);
-            res[1].up = r4[0]; res[1].down = r4[1];
-            const r5 = pinTrial(cm.GPIOB, 5);
-            res[2].up = r5[0]; res[2].down = r5[1];
-            const rc = pinTrial(cm.GPIOC, 11);
-            res[3].up = rc[0]; res[3].down = rc[1];
-        }
-        for (res) |t| {
-            log_line("[spi] pin {s}: pull up reads {d}, pull down reads {d} -> {s}\r\n", .{
-                t.name, t.up, t.down,
-                if (t.up == 1 and t.down == 0) "connected to nothing" else "driven, a live output",
-            });
-        }
-    }
-    // The last question: is the driver's serial out alive at all. With its chip
-    // select held low the pin should be driven, and a pull-down fights a driven
-    // high. If it reads one under the pull-down the chip is there and answering;
-    // if it reads zero, nothing on this pin is alive and the wire needs a meter.
-    {
-        cm.GPIOB.MODER.MODER4 = 0b00;
-        cm.GPIOB.PUPDR.PUPDR4 = 0b10; // pull down
-        cm.GPIOC.BSRR.BR13 = 1; // chip selected
-        clocks.delay_us(200);
-        const sel = (@as(u32, @bitCast(cm.GPIOB.IDR.*)) >> 4) & 1;
-        cm.GPIOC.BSRR.BS13 = 1;
-        clocks.delay_us(50);
-        const un = (@as(u32, @bitCast(cm.GPIOB.IDR.*)) >> 4) & 1;
-        cm.GPIOB.PUPDR.PUPDR4 = 0b00;
-        cm.GPIOB.MODER.MODER4 = 0b10;
-        cm.GPIOB.AFRL.AFRL4 = 6;
-        log_line("[spi] PB4 (miso) with pull down: {d} while selected, {d} while not (1 while selected = the driver is alive)\r\n", .{ sel, un });
-    }
-    // Is MISO held low, or is it simply that no slave ever drives it? With the
-    // chip select high nothing on the bus should be talking, so a pin that still
-    // reads zero is a short or another device holding the line; a pin that reads
-    // one is healthy and the silence comes from the chip.
-    {
-        const idle_high = cm.GPIOC.IDR.IDR11;
-        cm.GPIOC.BSRR.BR13 = 1; // select
-        clocks.delay_us(5);
-        const selected = cm.GPIOC.IDR.IDR11;
-        cm.GPIOC.BSRR.BS13 = 1; // deselect
-        // With the select high nothing should be driving the line. A pull-up
-        // tells the two cases apart: a line that rises was floating, and the
-        // silence is the chip's; a line that stays low is being held there by
-        // something that thinks it is selected.
-        cm.GPIOC.PUPDR.PUPDR11 = 0b01; // pull up
-        clocks.delay_us(5);
-        const idle_high_pu = cm.GPIOC.IDR.IDR11;
-        cm.GPIOC.BSRR.BR13 = 1;
-        clocks.delay_us(5);
-        const selected_pu = cm.GPIOC.IDR.IDR11;
-        cm.GPIOC.BSRR.BS13 = 1;
-        cm.GPIOC.PUPDR.PUPDR11 = 0b00; // back to no pull
-        log_line("[spi] miso PC11: {d}/{d} no pull, {d}/{d} pulled up, cs high/low (rises = floating, stays 0 = driven low)\r\n", .{ idle_high, selected, idle_high_pu, selected_pu });
-    }
+    log_line("[boot] drv8301 sr1={X} sr2={X} cr1={X} cr2={X} (DEAD = spi timeout)\r\n", .{ info.drv_sr1, info.drv_sr2, info.drv_cr1, info.drv_cr2 });
 
     // The amplifiers only settle once the driver is on and the phases are
     // switching (they drive 50% duty, so there is no motor current), so the
@@ -2790,8 +2586,6 @@ fn send_banner() void {
 /// the SPI status register after it. The point is to stop guessing why the chip
 /// answers zero: a frame that completes with SR showing no overrun and no mode
 /// fault, and RXNE set, is a chip that was clocked and said nothing.
-var spi_log: [32][3]u16 = .{.{ 0, 0, 0 }} ** 32;
-var spi_n: usize = 0;
 
 const drv8301_cmd = packed struct(u16) {
     rw: enum(u1) { read = 1, write = 0 } = .write,
@@ -2829,10 +2623,6 @@ const drv8301_cmd = packed struct(u16) {
         mem_st(gpioc_bssr, 1 << (13 + 16)); // nSCS low
         const x = spi_transmit(0xFFFF);
         mem_st(gpioc_bssr, 1 << 13); // nSCS high
-        if (spi_n < spi_log.len) {
-            spi_log[spi_n] = .{ frame, x orelse 0xDEAD, @truncate(mem_ld(spi3_base + spi_sr)) };
-            spi_n += 1;
-        }
         return x;
     }
 
