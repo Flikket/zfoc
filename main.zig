@@ -498,8 +498,15 @@ pub fn main() !void {
         _ = drv8301_cmd.write(0x3, 0x008); // control register 2, same as the working build
     }
     clocks.delay_us(100);
+    // Read each register twice and print both. The driver answers a read in the
+    // frame after the command, and whether that is one frame or two is cheaper to
+    // measure than to assume: if the first answer is noise and the second is the
+    // value written above, the reads have simply been off by a frame all along.
+    const c1a = drv8301_cmd.read(0x2) orelse 0xDEAD;
     info.drv_cr1 = drv8301_cmd.read(0x2) orelse 0xDEAD;
+    const c2a = drv8301_cmd.read(0x3) orelse 0xDEAD;
     info.drv_cr2 = drv8301_cmd.read(0x3) orelse 0xDEAD;
+    log_line("[boot] drv8301 cr1 {X} then {X}, cr2 {X} then {X} (wrote 117A and 1808)\r\n", .{ c1a, info.drv_cr1, c2a, info.drv_cr2 });
     log_line("[boot] drv8301 sr1={X} sr2={X} cr1={X} cr2={X} (DEAD = spi timeout)\r\n", .{ info.drv_sr1, info.drv_sr2, info.drv_cr1, info.drv_cr2 });
 
     // The amplifiers only settle once the driver is on and the phases are
