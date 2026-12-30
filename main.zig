@@ -494,6 +494,15 @@ pub fn main() !void {
     info.drv_cr2 = drv8301_cmd.read(0x3) orelse 0xDEAD;
     log_line("[boot] drv8301 sr1={X} sr2={X} cr1={X} cr2={X} (DEAD = spi timeout, want cr1=550 cr2=8)\r\n", .{ info.drv_sr1, info.drv_sr2, info.drv_cr1, info.drv_cr2 });
 
+    // By hand, with the peripheral out of the picture entirely.
+    {
+        const a = bitbang_2words(0x8000, 0xFFFF, false); // read sr1, sample early
+        const b = bitbang_2words(0x8000, 0xFFFF, true); // read sr1, sample late
+        const c = bitbang_2words(0x8800, 0xFFFF, true); // read sr2, sample late
+        log_line("[bb] sr1 early {X} late {X}, sr2 late {X} (0/FFFF = wire or chip, anything else = the controller)\r\n", .{ a[1], b[1], c[1] });
+        log_line("[bb] raw: sr1 early {X}/{X} late {X}/{X}\r\n", .{ a[0], a[1], b[0], b[1] });
+    }
+
     // All four SPI modes, one after another, each reading status register 1.
     // A chip that is alive but sampled on the wrong clock edge returns the same
     // code for every frame - zeros on one edge, ones on the other - which is
@@ -2777,6 +2786,59 @@ fn pinTrial(port: anytype, n: u5) [2]u32 {
     port.MODER.* = @bitCast((@as(u32, @bitCast(port.MODER.*)) & ~(@as(u32, 0b11) << shift)) | mod_old);
     port.PUPDR.* = @bitCast((@as(u32, @bitCast(port.PUPDR.*)) & ~(@as(u32, 0b11) << shift)) | pu_old);
     return .{ up, down };
+}
+
+/// Clock two words out by hand on PC10 (sck) and PC12 (mosi), reading PC11
+/// (miso), with the select held low across both.
+///
+/// This throws away the peripheral: no mode, no prescaler, no receive flags, no
+/// interrupt. If the chip answers here and not through SPI3, the fault is in the
+/// controller's configuration; if it does not answer here either, the fault is
+/// on the wire or in the chip, and no amount of firmware will change it.
+///
+/// `late` chooses where in the clock the line is read: after the rising edge or
+/// before it. Both are tried because the chip's phase is documented as the one
+/// this firmware already uses, and that one returns zeros.
+fn bitbang_2words(w0: u16, w1: u16, late: bool) [2]u16 {
+    cm.GPIOC.MODER.MODER10 = 0b01; // sck out
+    cm.GPIOC.MODER.MODER12 = 0b01; // mosi out
+    cm.GPIOC.MODER.MODER11 = 0b00; // miso in
+    cm.GPIOC.PUPDR.PUPDR11 = 0b00;
+    cm.GPIOC.ODR.ODR10 = 0;
+    var out: [2]u16 = .{ 0, 0 };
+    cm.GPIOC.BSRR.BR13 = 1; // select
+    clocks.delay_us(3);
+    const words: [2]u16 = .{ w0, w1 };
+    for (0..2) |wi| {
+        var v: u16 = 0;
+        var i: u5 = 0;
+        while (i < 16) : (i += 1) {
+            const shift: u5 = @intCast(15 - @as(u5, i));
+            const bit: u1 = @intCast((words[wi] >> @as(u4, @intCast(shift))) & 1);
+            cm.GPIOC.ODR.ODR12 = bit;
+            clocks.delay_us(3);
+            if (!late) {
+                v = (v << 1) | @as(u16, cm.GPIOC.IDR.IDR11);
+            }
+            cm.GPIOC.ODR.ODR10 = 1;
+            clocks.delay_us(3);
+            if (late) {
+                v = (v << 1) | @as(u16, cm.GPIOC.IDR.IDR11);
+            }
+            cm.GPIOC.ODR.ODR10 = 0;
+            clocks.delay_us(3);
+        }
+        out[wi] = v;
+    }
+    cm.GPIOC.BSRR.BS13 = 1;
+    clocks.delay_us(3);
+    cm.GPIOC.MODER.MODER10 = 0b10;
+    cm.GPIOC.MODER.MODER11 = 0b10;
+    cm.GPIOC.MODER.MODER12 = 0b10;
+    cm.GPIOC.AFRH.AFRH10 = 6;
+    cm.GPIOC.AFRH.AFRH11 = 6;
+    cm.GPIOC.AFRH.AFRH12 = 6;
+    return out;
 }
 
 fn spi_transmit(tx: u16) ?u16 {
