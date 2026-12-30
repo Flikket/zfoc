@@ -490,6 +490,18 @@ pub fn main() !void {
     for (0..spi_n) |i| {
         log_line("[spi] {d}: tx {X} rx {X} sr {X}\r\n", .{ i, spi_log[i][0], spi_log[i][1], spi_log[i][2] });
     }
+    // Is MISO held low, or is it simply that no slave ever drives it? With the
+    // chip select high nothing on the bus should be talking, so a pin that still
+    // reads zero is a short or another device holding the line; a pin that reads
+    // one is healthy and the silence comes from the chip.
+    {
+        const idle_high = cm.GPIOC.IDR.IDR11;
+        cm.GPIOC.BSRR.BR13 = 1; // select
+        clocks.delay_us(5);
+        const selected = cm.GPIOC.IDR.IDR11;
+        cm.GPIOC.BSRR.BS13 = 1; // deselect
+        log_line("[spi] miso PC11: {d} with cs high, {d} with cs low (want 1 then 0 or 1)\r\n", .{ idle_high, selected });
+    }
 
     // The amplifiers only settle once the driver is on and the phases are
     // switching (they drive 50% duty, so there is no motor current), so the
