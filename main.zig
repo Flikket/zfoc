@@ -563,6 +563,9 @@ pub fn main() !void {
     // Skipped when a hold is requested for the whole run: this block ends with
     // prober.hold = false and would silently undo it, leaving the prober pulsing
     // and the [hold] line printing the gap between pulses, which reads as zeros.
+    if (build_options.crawl > 0.0) {
+        log_line("[crawl] EXPERIMENTAL: the torque axis current it regulates on reads about five times what the applied volts and the winding resistance allow (0.5 V and 1.9 A on a 1.25 ohm phase), so the loop is trusting a number that is not the current. Treat anything it does as untested and watch for heating.\r\n", .{});
+    }
     if (build_options.prober and build_options.calhold < 0) {
         // Hold a steady vector along phase A and read the current back, with the
         // interrupt running and writing the duty exactly as the pulses do. The
