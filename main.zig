@@ -384,15 +384,21 @@ pub fn main() !void {
     // not attached to, which is why the answer was always zero and the status
     // registers read back empty.
     cm.GPIOB.MODER.MODER12 = 0b01;
-    cm.GPIOB.MODER.MODER3 = 0b10;
-    cm.GPIOB.MODER.MODER4 = 0b10;
-    cm.GPIOB.MODER.MODER5 = 0b10;
-    cm.GPIOB.OSPEEDR.OSPEEDR3 = 3;
-    cm.GPIOB.OSPEEDR.OSPEEDR4 = 3;
-    cm.GPIOB.OSPEEDR.OSPEEDR5 = 3;
-    cm.GPIOB.AFRL.AFRL3 = 6;
-    cm.GPIOB.AFRL.AFRL4 = 6;
-    cm.GPIOB.AFRL.AFRL5 = 6;
+    cm.GPIOC.MODER.MODER10 = 0b10;
+    cm.GPIOC.MODER.MODER11 = 0b10;
+    cm.GPIOC.MODER.MODER12 = 0b10;
+    cm.GPIOC.OSPEEDR.OSPEEDR10 = 3;
+    cm.GPIOC.OSPEEDR.OSPEEDR11 = 3;
+    cm.GPIOC.OSPEEDR.OSPEEDR12 = 3;
+    cm.GPIOC.AFRH.AFRH10 = 6;
+    cm.GPIOC.AFRH.AFRH11 = 6;
+    cm.GPIOC.AFRH.AFRH12 = 6;
+    // PB4 and PB5 have a hard pull-up on them and never move: that is the other
+    // device on this bus, not the driver. PC11 reads zero with the select high
+    // and one with it low, which is a chip being selected, so the bus lives here.
+    cm.GPIOB.MODER.MODER3 = 0b00;
+    cm.GPIOB.MODER.MODER4 = 0b00;
+    cm.GPIOB.MODER.MODER5 = 0b00;
     cm.GPIOC.MODER.MODER13 = 0b01;
     cm.GPIOC.OSPEEDR.OSPEEDR13 = 3;
     cm.GPIOC.ODR.ODR13 = 1;
@@ -2675,10 +2681,13 @@ const drv8301_cmd = packed struct(u16) {
     /// to cr2 never took, so the amplifiers sat at the power-on default of 10
     /// while everything downstream was scaled for 40.
     fn transmit(frame: u16) ?u16 {
+        // One select for both words. The driver puts its answer in the frame
+        // after the command, and whether it counts frames by nSCS edges or by
+        // clock bursts is not documented here; keeping the select low across the
+        // pair covers both readings of it, and the earlier split into two
+        // selects returned nothing but zeros.
         cm.GPIOC.BSRR.BR13 = 1; // nSCS low
         _ = spi_transmit(frame);
-        cm.GPIOC.BSRR.BS13 = 1; // nSCS high
-        cm.GPIOC.BSRR.BR13 = 1; // nSCS low
         const x = spi_transmit(0xFFFF);
         cm.GPIOC.BSRR.BS13 = 1; // nSCS high
         if (spi_n < spi_log.len) {
