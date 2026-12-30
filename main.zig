@@ -304,6 +304,9 @@ fn setup_timing() void {
     observer = hfi.Observer.init(observer_config(isr_hz));
 }
 
+/// Last crawl stop already reported, so a latched stop is printed once.
+var reported_stop: u8 = 0;
+
 pub fn main() !void {
     if (build_options.calhold >= 0) {
         prober.hold = true;
@@ -767,10 +770,16 @@ pub fn main() !void {
         const err = @atomicLoad(i32, &telemetry.err_milli, .monotonic);
         const hf_ma = @atomicLoad(u32, &telemetry.hf_ma, .monotonic);
         const ia_ma = @atomicLoad(i32, &telemetry.ia_ma, .monotonic);
-        if (build_options.crawl > 0.0) {
+        if (build_options.crawl > 0.0 and (prober.crawl_stop == 0 or prober.crawl_stop != reported_stop)) {
             // The crawl line: what it is trying to do and what actually happened.
             // stop 1 = the fit lost the rotor, 2 = the current ran away from the
             // target, 3 = the twenty second budget ran out.
+            //
+            // A stop latches and nothing after it changes, so printing on every
+            // banner repeated one identical line down the log, which read as though
+            // a new run had happened each time. Print while running, and once at the
+            // moment it stops.
+            reported_stop = prober.crawl_stop;
             const r2 = prober.res;
             const a_deg: u32 = @intFromFloat(finite(r2.axis * 57.2958, 0.0) + 0.5);
             log_line("[crawl] angle {d} deg, iq {d} mA of {d}, volts {d}.{d}, ramp {d}%, stop {d}, ticks {d}\r\n", .{

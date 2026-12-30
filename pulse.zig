@@ -152,9 +152,10 @@ pub const Config = struct {
     crawl_amps: f32 = 0.0,
     /// Hard stop, in ticks at 40 kHz. Twenty seconds.
     crawl_max_ticks: u32 = 400_000, // twenty seconds at the 20 kHz tick rate
-    /// Volts the crawl may use. A winding here is a fraction of an ohm, so half a
-    /// volt is already a couple of amps: the clamp is a safety limit, not headroom.
-    crawl_max_volts: f32 = 0.5,
+    /// Volts the crawl may use. The winding is about 0.17 ohm - half a volt across
+    /// it is three amps, which is what the first run did - so the clamp sits where
+    /// a half amp target plus headroom lives, and not where a full amp does.
+    crawl_max_volts: f32 = 0.15,
 };
 
 /// Chord lengths the calibration mode reports separately.
@@ -614,15 +615,16 @@ pub const Prober = struct {
         const target = cfg.crawl_amps * self.crawl_ramp;
         // The resistance is well under an ohm on this motor, so this loop needs
         // small voltages and the clamp is what keeps a wrong estimate harmless.
-        // The gain is per tick and there are about 576 in a frame: 0.0008 gives
-        // roughly 0.46 V per frame per amp of error, which settles in a few frames
-        // without turning the loop into a relay that jumps to the clamp.
+        // The gain is per tick and there are about 576 in a frame: 0.0002 gives
+        // roughly 0.11 V per frame per amp of error, which settles in a few frames.
         //
-        // It was 0.0002 while the current was being read four times too large,
-        // which made the same physical error look four times bigger and the loop
-        // four times faster than it now is. Scaling it with the measurement keeps
-        // the response the bench was tuned to.
-        var v = self.crawl_v + 0.0008 * (target - i_q);
+        // It stays at 0.0002. Scaling it with the current reading looked right and
+        // is backwards: while the reading was four times the true current the error
+        // was too, so the same gain already produced the intended physical
+        // response, and raising it made the loop four times faster than the bench
+        // tuning. The first run with 0.0008 reached the voltage clamp in six tenths
+        // of a second and drove three amps through a 0.17 ohm winding.
+        var v = self.crawl_v + 0.0002 * (target - i_q);
         v = std.math.clamp(v, -cfg.crawl_max_volts, cfg.crawl_max_volts);
         self.crawl_v = v;
         return v;
