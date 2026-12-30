@@ -232,6 +232,15 @@ pub const Prober = struct {
     /// The other level of the hold: 0 for a unipolar square, -hold_volts for a
     /// bipolar one.
     hold_second: f32 = 0.0,
+    /// Ticks a hold may last before the bridge is parked, and a hard zero means
+    /// no limit.
+    ///
+    /// A hold is a standstill winding carrying DC. At two volts on a 1.25 ohm
+    /// phase that is over three watts with no airflow, and the holds asked for
+    /// during this work ran for minutes: the housing of the motor melted. Two
+    /// seconds is longer than anything needs to read one line and short enough
+    /// that the winding cannot cook.
+    hold_max_ticks: u32 = 80_000,
     /// Which axis the hold modes drive. The bootstrap of a high side is charged
     /// only while that leg's low side is on, so whether a vector can even be
     /// held along B says whether B's bootstrap is alive.
@@ -373,6 +382,11 @@ pub const Prober = struct {
         // axis, so the difference is temporal. These three modes separate the
         // shape of the switching from its rate.
         if (self.hold) {
+            if (self.hold_max_ticks != 0 and self.hold_n >= self.hold_max_ticks) {
+                self.hold = false;
+                self.tick +%= 1;
+                return axisVolts(0, 0.0);
+            }
             var v = self.hold_volts;
             if (self.hold_mode != 0) {
                 const half: u32 = @max(self.hold_half, 1);
