@@ -481,13 +481,22 @@ pub fn main() !void {
     // this firmware assumes in adc_to_amps, and until now nothing ever wrote it.
     // The first write is ignored often enough that the reference sends it five
     // times; do the same rather than wonder later why the gain did not take.
-    for (0..5) |_| _ = drv8301_cmd.write(0x2, 0x0550); // control register 1
+    // The values the board's own firmware uses, read back from a working build:
+    // sr1=0 sr2=0x801 cr1=0x117A cr2=0x1808. The difference in cr1 matters: 0x117A
+    // has bits 12:11 at 10, which is amplifier gain 40, while the 0x0550 written
+    // here before has them at 00, which is gain 10. The write never set 40 as its
+    // comment claimed, it set 10, and every current in every log has been four
+    // times its real value since.
+    // 0x117A is a whole frame, not a data word: rw=0 (write), address 0010 = CR1,
+    // data 0x17A. The working build's CR2 frame 0x1808 carries data 0x008, which is
+    // what this firmware already writes, so the registers differ in CR1 alone.
+    for (0..5) |_| _ = drv8301_cmd.write(0x2, 0x17A); // control register 1
     // Only ask for gain 40 if the firmware is also scaling for 40. On this board
     // the frames are not answered, so the chip stays at its power-on default of
     // 10 and -Dcgain=10 is the truthful setting; writing 0x0008 anyway would
     // leave a trap for the day the spi starts answering again.
     if (build_options.cgain >= 20.0) {
-        _ = drv8301_cmd.write(0x3, 0x0008); // control register 2, gain 40
+        _ = drv8301_cmd.write(0x3, 0x008); // control register 2, same as the working build
     }
     clocks.delay_us(100);
     info.drv_cr1 = drv8301_cmd.read(0x2) orelse 0xDEAD;
