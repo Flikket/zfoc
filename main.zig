@@ -500,7 +500,19 @@ pub fn main() !void {
         clocks.delay_us(5);
         const selected = cm.GPIOC.IDR.IDR11;
         cm.GPIOC.BSRR.BS13 = 1; // deselect
-        log_line("[spi] miso PC11: {d} with cs high, {d} with cs low (want 1 then 0 or 1)\r\n", .{ idle_high, selected });
+        // With the select high nothing should be driving the line. A pull-up
+        // tells the two cases apart: a line that rises was floating, and the
+        // silence is the chip's; a line that stays low is being held there by
+        // something that thinks it is selected.
+        cm.GPIOC.PUPDR.PUPDR11 = 0b01; // pull up
+        clocks.delay_us(5);
+        const idle_high_pu = cm.GPIOC.IDR.IDR11;
+        cm.GPIOC.BSRR.BR13 = 1;
+        clocks.delay_us(5);
+        const selected_pu = cm.GPIOC.IDR.IDR11;
+        cm.GPIOC.BSRR.BS13 = 1;
+        cm.GPIOC.PUPDR.PUPDR11 = 0b00; // back to no pull
+        log_line("[spi] miso PC11: {d}/{d} no pull, {d}/{d} pulled up, cs high/low (rises = floating, stays 0 = driven low)\r\n", .{ idle_high, selected, idle_high_pu, selected_pu });
     }
 
     // The amplifiers only settle once the driver is on and the phases are
