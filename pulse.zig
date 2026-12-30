@@ -581,7 +581,11 @@ pub const Prober = struct {
         // The three phase currents. Phase A has no channel, so it is the sum.
         const i_a = -(ia + ib);
         const i_b = ia;
-        const angle = self.res.axis + std.math.pi / 2.0;
+        // Minus a quarter turn, not plus: measured on the bench, positive volts
+        // along axis + 90 drove the torque axis current to -3.8 A, so the sign of
+        // that rotation is the other way and the loop was correcting in the wrong
+        // direction until the current limit caught it.
+        const angle = self.res.axis - std.math.pi / 2.0;
         const i_alpha = i_a;
         const i_beta = (i_a + 2.0 * i_b) * 0.5773503;
         const i_q = -@sin(angle) * i_alpha + @cos(angle) * i_beta;
@@ -609,7 +613,12 @@ pub const Prober = struct {
         const target = cfg.crawl_amps * self.crawl_ramp;
         // The resistance is about one ohm on this motor, so a volt per amp is
         // the right order and the clamp keeps a wrong estimate from doing harm.
-        var v = self.crawl_v + 0.02 * (target - i_q);
+        // The gain is per tick and there are about 576 of them in a frame, so the
+        // old 0.02 integrated eleven volts of correction per frame: the clamp was
+        // reached within the ramp and the loop was a relay that overshot to the
+        // current limit. 0.0002 gives about 0.1 V per frame per amp of error,
+        // which settles in a few frames.
+        var v = self.crawl_v + 0.0002 * (target - i_q);
         v = std.math.clamp(v, -cfg.crawl_max_volts, cfg.crawl_max_volts);
         self.crawl_v = v;
         return v;
