@@ -46,6 +46,13 @@ pub fn build(b: *std.Build) !void {
     // mode in which the prober moves the motor instead of measuring it, so it is
     // off unless asked for, with a current limit, a voltage clamp, an abort when
     // the fit loses the rotor, and a twenty second stop.
+    // Amplifier gain the firmware assumes. The DRV8301 power-on default is 10,
+    // and the SPI writes that would raise it to 40 are not reaching the chip:
+    // every boot reads back cr1=0 cr2=0. So the number here has to be whichever
+    // gain the chip is actually running at, and that is settled by measurement,
+    // not by argument: hold a vector, compare the amps with volts over ohms.
+    const cgain = b.option(f32, "cgain", "current sense amplifier gain the chip is running at (default 40)") orelse 40.0;
+    opts.addOption(f32, "cgain", cgain);
     const crawl = b.option(f32, "crawl", "crawl torque in amps along the measured angle (default 0 = off)") orelse 0.0;
     opts.addOption(f32, "crawl", crawl);
     const gap = b.option(u32, "gap", "prober gap ticks between pulses (default 44)") orelse 44;

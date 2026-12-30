@@ -69,7 +69,7 @@ const adc_full_scale: f32 = 4096.0;
 // writes used to be discarded along with the reads), so the number here and the
 // number in the chip agree - which they did not while the gain was left at the
 // reset value of 10 and everything was scaled for 40.
-const current_gain: f32 = 40.0;
+const current_gain: f32 = build_options.cgain;
 const shunt_ohm: f32 = 0.0005; // 0.5 mOhm, ODrive v3.5 and later
 /// Bus divider on the 24 V board: 11:1.
 const vbus_divider: f32 = 11.0;
