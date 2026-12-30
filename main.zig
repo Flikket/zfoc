@@ -2787,7 +2787,10 @@ const drv8301_cmd = packed struct(u16) {
     }
 
     fn read(addr: u4) ?u16 {
-        return transmit(0x8000 | (@as(u16, addr) << 11));
+        // The data field is a don't-care on a read, but the reference build fills
+        // it with addr+1 (its reads come out as 0x8001, 0x8802, 0x9003, 0x9804) and
+        // there is no reason to keep a difference that buys nothing.
+        return transmit(0x8000 | (@as(u16, addr) << 11) | (@as(u16, addr) + 1));
     }
 };
 
