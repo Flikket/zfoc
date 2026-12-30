@@ -480,6 +480,17 @@ pub fn main() !void {
     info.drv_cr2 = drv8301_cmd.read(0x3) orelse 0xDEAD;
     log_line("[boot] drv8301 sr1={X} sr2={X} cr1={X} cr2={X} (DEAD = spi timeout, want cr1=550 cr2=8)\r\n", .{ info.drv_sr1, info.drv_sr2, info.drv_cr1, info.drv_cr2 });
 
+    // Idle frames: whatever the chip put on the wire, eight clocks of 0xFFFF in
+    // a row will shift it out and leave no doubt about whether MISO ever moves.
+    for (0..8) |_| _ = drv8301_cmd.transmit(0xFFFF);
+    log_line("[spi] spi3 cr1={X} sr={X} (MODF=bit5, OVR=bit6, BSY=bit7, RXNE=bit0, TXE=bit1)\r\n", .{
+        mem_ld(spi3_base + spi_cr1),
+        mem_ld(spi3_base + spi_sr),
+    });
+    for (0..spi_n) |i| {
+        log_line("[spi] {d}: tx {X} rx {X} sr {X}\r\n", .{ i, spi_log[i][0], spi_log[i][1], spi_log[i][2] });
+    }
+
     // The amplifiers only settle once the driver is on and the phases are
     // switching (they drive 50% duty, so there is no motor current), so the
     // offsets that are actually used are measured here, not above.
@@ -2560,6 +2571,13 @@ fn send_banner() void {
 // DRV8301 (SPI3)
 // ---------------------------------------------------------------------------
 
+/// Every frame the driver exchange sends, with what came back and the state of
+/// the SPI status register after it. The point is to stop guessing why the chip
+/// answers zero: a frame that completes with SR showing no overrun and no mode
+/// fault, and RXNE set, is a chip that was clocked and said nothing.
+var spi_log: [32][3]u16 = .{.{ 0, 0, 0 }} ** 32;
+var spi_n: usize = 0;
+
 const drv8301_cmd = packed struct(u16) {
     rw: enum(u1) { read = 1, write = 0 } = .write,
     addr: u4 = 0,
@@ -2583,6 +2601,10 @@ const drv8301_cmd = packed struct(u16) {
         cm.GPIOC.BSRR.BR13 = 1; // nSCS low
         const x = spi_transmit(0xFFFF);
         cm.GPIOC.BSRR.BS13 = 1; // nSCS high
+        if (spi_n < spi_log.len) {
+            spi_log[spi_n] = .{ frame, x orelse 0xDEAD, @truncate(mem_ld(spi3_base + spi_sr)) };
+            spi_n += 1;
+        }
         return x;
     }
 
@@ -2610,6 +2632,7 @@ fn spi_init(spi: type) void {
 }
 
 const spi3_base: usize = 0x40003C00;
+const spi_cr1: usize = 0x00;
 const spi_sr: usize = 0x08;
 const spi_dr: usize = 0x0C;
 const spi_rxne: u32 = 1 << 0;
