@@ -528,6 +528,24 @@ pub fn main() !void {
             });
         }
     }
+    // The last question: is the driver's serial out alive at all. With its chip
+    // select held low the pin should be driven, and a pull-down fights a driven
+    // high. If it reads one under the pull-down the chip is there and answering;
+    // if it reads zero, nothing on this pin is alive and the wire needs a meter.
+    {
+        cm.GPIOB.MODER.MODER4 = 0b00;
+        cm.GPIOB.PUPDR.PUPDR4 = 0b10; // pull down
+        cm.GPIOC.BSRR.BR13 = 1; // chip selected
+        clocks.delay_us(200);
+        const sel = (@as(u32, @bitCast(cm.GPIOB.IDR.*)) >> 4) & 1;
+        cm.GPIOC.BSRR.BS13 = 1;
+        clocks.delay_us(50);
+        const un = (@as(u32, @bitCast(cm.GPIOB.IDR.*)) >> 4) & 1;
+        cm.GPIOB.PUPDR.PUPDR4 = 0b00;
+        cm.GPIOB.MODER.MODER4 = 0b10;
+        cm.GPIOB.AFRL.AFRL4 = 6;
+        log_line("[spi] PB4 (miso) with pull down: {d} while selected, {d} while not (1 while selected = the driver is alive)\r\n", .{ sel, un });
+    }
     // Is MISO held low, or is it simply that no slave ever drives it? With the
     // chip select high nothing on the bus should be talking, so a pin that still
     // reads zero is a short or another device holding the line; a pin that reads
