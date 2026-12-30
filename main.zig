@@ -739,12 +739,20 @@ pub fn main() !void {
             // conversion of a negative number is undefined behaviour, which on
             // this target hung the board rather than printing a wrong number.
             const set_mv: i32 = @intFromFloat(@round(finite(build_options.calv * 1000.0, 0.0)));
-            log_line("[hold] axis {d} at {d} mV: currents A/B/C {d}/{d}/{d} mA, ccr {d}/{d}/{d} of {d}\r\n", .{
+            // Raw counts next to the amps: a channel that reads exactly its
+            // offset while current flows elsewhere is not measuring a phase at
+            // all, it is measuring nothing, and no arithmetic downstream can
+            // recover from that.
+            log_line("[hold] axis {d} at {d} mV: currents A/B/C {d}/{d}/{d} mA, raw {d}/{d} (offset {d}/{d}), ccr {d}/{d}/{d} of {d}\r\n", .{
                 build_options.calhold,
                 set_mv,
                 ia_ma,
                 ib_ma_,
                 -(ia_ma + ib_ma_),
+                @atomicLoad(u32, &telemetry.raw_a, .monotonic),
+                @atomicLoad(u32, &telemetry.raw_b, .monotonic),
+                @as(u32, @intFromFloat(finite(current_offset_counts[0], 0.0) + 0.5)),
+                @as(u32, @intFromFloat(finite(current_offset_counts[1], 0.0) + 0.5)),
                 @atomicLoad(u32, &telemetry.ccr_a, .monotonic),
                 @atomicLoad(u32, &telemetry.ccr_b, .monotonic),
                 @atomicLoad(u32, &telemetry.ccr_c, .monotonic),
