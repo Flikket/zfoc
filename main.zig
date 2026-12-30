@@ -374,20 +374,28 @@ pub fn main() !void {
     cm.GPIOD.MODER.MODER2 = 0b00;
     cm.GPIOB.ODR.ODR2 = 1;
 
-    // SPI3 (DRV8301) - PB12 is the enable pin, PC13 the chip select
+    // SPI3 (DRV8301) - PB12 is the enable pin, PC13 the chip select.
+    //
+    // The bus itself is on PB3/PB4/PB5, not on PC10/11/12. SPI3 has both
+    // mappings and this board uses the first: PB4 read as a live output under
+    // both a pull-up and a pull-down, which is what a pin connected to a chip's
+    // push-pull driver looks like, while PC11 followed the pull both ways and was
+    // connected to nothing. Every frame ever sent went out on pins the driver is
+    // not attached to, which is why the answer was always zero and the status
+    // registers read back empty.
     cm.GPIOB.MODER.MODER12 = 0b01;
-    cm.GPIOC.MODER.MODER10 = 0b10;
-    cm.GPIOC.MODER.MODER11 = 0b10;
-    cm.GPIOC.MODER.MODER12 = 0b10;
+    cm.GPIOB.MODER.MODER3 = 0b10;
+    cm.GPIOB.MODER.MODER4 = 0b10;
+    cm.GPIOB.MODER.MODER5 = 0b10;
+    cm.GPIOB.OSPEEDR.OSPEEDR3 = 3;
+    cm.GPIOB.OSPEEDR.OSPEEDR4 = 3;
+    cm.GPIOB.OSPEEDR.OSPEEDR5 = 3;
+    cm.GPIOB.AFRL.AFRL3 = 6;
+    cm.GPIOB.AFRL.AFRL4 = 6;
+    cm.GPIOB.AFRL.AFRL5 = 6;
     cm.GPIOC.MODER.MODER13 = 0b01;
-    cm.GPIOC.OSPEEDR.OSPEEDR10 = 3;
-    cm.GPIOC.OSPEEDR.OSPEEDR11 = 3;
-    cm.GPIOC.OSPEEDR.OSPEEDR12 = 3;
     cm.GPIOC.OSPEEDR.OSPEEDR13 = 3;
     cm.GPIOC.ODR.ODR13 = 1;
-    cm.GPIOC.AFRH.AFRH10 = 6;
-    cm.GPIOC.AFRH.AFRH11 = 6;
-    cm.GPIOC.AFRH.AFRH12 = 6;
     spi_init(cm.SPI3);
     log_line("[boot] step 2/7: drv8301 pins + spi3 init done\r\n", .{});
 
