@@ -503,6 +503,22 @@ pub fn main() !void {
     info.drv_cr2 = drv8301_cmd.read(0x3) orelse 0xDEAD;
     log_line("[boot] drv8301 sr1={X} sr2={X} cr1={X} cr2={X} (DEAD = spi timeout, want cr1=550 cr2=8)\r\n", .{ info.drv_sr1, info.drv_sr2, info.drv_cr1, info.drv_cr2 });
 
+    // The sequence the board's own firmware runs, in its order: enable, wait, two
+    // writes, and only then read. It printed sr1=0 sr2=0x801 cr1=0x117A cr2=0x1808
+    // on this same board, so if this pass prints the same numbers the difference
+    // was never the wiring or the frames, it was what this firmware did before.
+    {
+        cm.GPIOB.ODR.ODR12 = 1;
+        clocks.delay_ms(2);
+        _ = drv8301_cmd.transmit(0x117A); // write cr1
+        _ = drv8301_cmd.transmit(0x1808); // write cr2
+        const r1 = drv8301_cmd.transmit(0x8001) orelse 0xDEAD; // read sr1
+        const r2 = drv8301_cmd.transmit(0x8802) orelse 0xDEAD; // read sr2
+        const r3 = drv8301_cmd.transmit(0x9003) orelse 0xDEAD; // read cr1
+        const r4 = drv8301_cmd.transmit(0x9804) orelse 0xDEAD; // read cr2
+        log_line("[drv] retry as the reference build: sr1={X} sr2={X} cr1={X} cr2={X}\r\n", .{ r1, r2, r3, r4 });
+    }
+
     // By hand, with the peripheral out of the picture entirely.
     {
         const a = bitbang_2words(0x8000, 0xFFFF, false); // read sr1, sample early
