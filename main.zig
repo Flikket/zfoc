@@ -481,31 +481,21 @@ pub fn main() !void {
     // every exchange, and which values the control registers will hold - because at
     // step 2 the chip was still off and could only answer with zeros.
     {
-        const reads = [_]struct { frame: u16, name: []const u8 }{
-            .{ .frame = 0x8000, .name = "sr1" },
-            .{ .frame = 0x8800, .name = "sr2" },
-            .{ .frame = 0x9000, .name = "cr1" },
-            .{ .frame = 0x9800, .name = "cr2" },
-        };
-        for (reads) |r| {
-            const dummy = drv8301_cmd.transmit(r.frame) orelse 0xDEAD;
-            log_line("[spi] read {s}: command word {X}, dummy word {X}\r\n", .{ r.name, info.drv_cmd_reply, dummy });
+        // Two series of the same question, differing only in the data field of the
+        // read frame. The boot block's reads carry addr+1 there and answer; the
+        // probe's carried zero and did not. Twenty of each, a millisecond apart, so
+        // that neither a warm-up nor a delay can be mistaken for the cause.
+        log_line("[spi] sr2 with data field set (0x8802):\r\n", .{});
+        for (0..20) |i| {
+            const d = drv8301_cmd.transmit(0x8802) orelse 0xDEAD;
+            log_line("[spi] {d}: cmd {X} dummy {X}\r\n", .{ i, info.drv_cmd_reply, d });
+            clocks.delay_ms(1);
         }
-        const probes = [_]struct { reg: u4, value: u16, name: []const u8 }{
-            .{ .reg = 0x2, .value = 0x7FF, .name = "cr1 <- 7FF" },
-            .{ .reg = 0x2, .value = 0x000, .name = "cr1 <- 000" },
-            .{ .reg = 0x2, .value = 0x17A, .name = "cr1 <- 17A" },
-            .{ .reg = 0x3, .value = 0x7FF, .name = "cr2 <- 7FF" },
-            .{ .reg = 0x3, .value = 0x000, .name = "cr2 <- 000" },
-            .{ .reg = 0x3, .value = 0x008, .name = "cr2 <- 008" },
-        };
-        for (probes) |p| {
-            _ = drv8301_cmd.write(p.reg, @truncate(p.value));
-            clocks.delay_us(100);
-            const first = drv8301_cmd.read(p.reg) orelse 0xDEAD;
-            const cmd1 = info.drv_cmd_reply;
-            const second = drv8301_cmd.read(p.reg) orelse 0xDEAD;
-            log_line("[spi] {s}: command {X} dummy {X} | command {X} dummy {X}\r\n", .{ p.name, cmd1, first, info.drv_cmd_reply, second });
+        log_line("[spi] sr2 with data field zero (0x8800):\r\n", .{});
+        for (0..20) |i| {
+            const d = drv8301_cmd.transmit(0x8800) orelse 0xDEAD;
+            log_line("[spi] {d}: cmd {X} dummy {X}\r\n", .{ i, info.drv_cmd_reply, d });
+            clocks.delay_ms(1);
         }
     }
 
