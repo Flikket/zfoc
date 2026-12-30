@@ -152,6 +152,10 @@ pub const Config = struct {
     crawl_amps: f32 = 0.0,
     /// Hard stop, in ticks at 40 kHz. Twenty seconds.
     crawl_max_ticks: u32 = 400_000, // twenty seconds at the 20 kHz tick rate
+    /// Winding resistance the crawl works from, in ohms: the volts the target
+    /// current needs are computed from it rather than found by the loop. Measured
+    /// on this motor: 0.2 V across it carries 2.2 A.
+    crawl_r_est: f32 = 0.09,
     /// Volts the crawl may use. The winding is about 0.17 ohm - half a volt across
     /// it is three amps, which is what the first run did - so the clamp sits where
     /// a half amp target plus headroom lives, and not where a full amp does.
@@ -346,6 +350,8 @@ pub const Prober = struct {
     volts_lo: [3]f32 = .{ 0.0, 0.0, 0.0 },
     /// Crawl state: voltage applied last tick, ramp 0..1, ticks spent crawling.
     crawl_v: f32 = 0.0,
+    /// Correction on top of the feed forward voltage, in volts.
+    crawl_corr: f32 = 0.0,
     crawl_ramp: f32 = 0.0,
     crawl_ticks: u32 = 0,
     /// Consecutive ticks with a failed fit, so one bad cycle does not stop it.
@@ -616,15 +622,19 @@ pub const Prober = struct {
         // The resistance is well under an ohm on this motor, so this loop needs
         // small voltages and the clamp is what keeps a wrong estimate harmless.
         // The gain is per tick and there are about 576 in a frame: 0.0002 gives
-        // roughly 0.11 V per frame per amp of error, which settles in a few frames.
+        // The plant here is nearly a resistor: half an amp through this winding is
+        // about forty five millivolts, which is less than one step of the loop when
+        // the error is a full amp. Chasing that with gain alone means every step
+        // overshoots the whole answer, which is what the first two runs did - three
+        // amps, then two, both ending in the overcurrent guard.
         //
-        // It stays at 0.0002. Scaling it with the current reading looked right and
-        // is backwards: while the reading was four times the true current the error
-        // was too, so the same gain already produced the intended physical
-        // response, and raising it made the loop four times faster than the bench
-        // tuning. The first run with 0.0008 reached the voltage clamp in six tenths
-        // of a second and drove three amps through a 0.17 ohm winding.
-        var v = self.crawl_v + 0.0002 * (target - i_q);
+        // So give it the answer up front. The volts the target needs follow from the
+        // winding resistance, and the loop only corrects what that estimate gets
+        // wrong: a small gain on a small error, not a big gain on the whole current.
+        const feed_forward = cfg.crawl_r_est * target;
+        self.crawl_corr += 0.00002 * (target - i_q);
+        self.crawl_corr = std.math.clamp(self.crawl_corr, -0.1, 0.1);
+        var v = feed_forward + self.crawl_corr;
         v = std.math.clamp(v, -cfg.crawl_max_volts, cfg.crawl_max_volts);
         self.crawl_v = v;
         return v;
