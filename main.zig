@@ -439,6 +439,11 @@ pub fn main() !void {
         const q3 = drv8301_cmd.transmit(0x9003) orelse 0xDEAD; // read cr1
         const q4 = drv8301_cmd.transmit(0x9804) orelse 0xDEAD; // read cr2
         log_line("[drv] quiet bus: sr1={X} sr2={X} cr1={X} cr2={X}\r\n", .{ q1, q2, q3, q4 });
+        // nFAULT is an open drain output the driver pulls low on any fault, so it
+        // is the one thing about the chip that can be read without the spi working:
+        // low means the chip is powered, running and unhappy; high means either it
+        // is healthy or it is not driving the pin at all.
+        log_line("[drv] nfault (PD2) = {d}\r\n", .{cm.GPIOD.IDR.IDR2});
     }
 
     if (build_options.minimal) {
