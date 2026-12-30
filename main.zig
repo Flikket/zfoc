@@ -481,22 +481,32 @@ pub fn main() !void {
     // every exchange, and which values the control registers will hold - because at
     // step 2 the chip was still off and could only answer with zeros.
     {
-        // Two series of the same question, differing only in the data field of the
-        // read frame. The boot block's reads carry addr+1 there and answer; the
-        // probe's carried zero and did not. Twenty of each, a millisecond apart, so
-        // that neither a warm-up nor a delay can be mistaken for the cause.
-        log_line("[spi] sr2 with data field set (0x8802):\r\n", .{});
-        for (0..20) |i| {
-            const d = drv8301_cmd.transmit(0x8802) orelse 0xDEAD;
-            log_line("[spi] {d}: cmd {X} dummy {X}\r\n", .{ i, info.drv_cmd_reply, d });
-            clocks.delay_ms(1);
+        // The four spi modes, now that the select is actually moving. The earlier
+        // sweep of these ran while it never did, so it proved nothing. Five asks per
+        // mode: one answer out of five is a marginal bus, five out of five is a mode.
+        const modes = [_]struct { cpol: u32, cpha: u32 }{
+            .{ .cpol = 0, .cpha = 0 },
+            .{ .cpol = 0, .cpha = 1 },
+            .{ .cpol = 1, .cpha = 0 },
+            .{ .cpol = 1, .cpha = 1 },
+        };
+        for (modes) |mo| {
+            var cr1 = mem_ld(spi3_base + spi_cr1);
+            cr1 &= ~@as(u32, 0b11);
+            cr1 |= (mo.cpol << 1) | mo.cpha;
+            mem_st(spi3_base + spi_cr1, cr1);
+            clocks.delay_us(50);
+            var answers: [5]u16 = .{ 0, 0, 0, 0, 0 };
+            for (0..5) |k| {
+                answers[k] = drv8301_cmd.transmit(0x8802) orelse 0xDEAD;
+                clocks.delay_us(200);
+            }
+            log_line("[spi] mode {d}{d}: sr2 {X} {X} {X} {X} {X}\r\n", .{ mo.cpol, mo.cpha, answers[0], answers[1], answers[2], answers[3], answers[4] });
         }
-        log_line("[spi] sr2 with data field zero (0x8800):\r\n", .{});
-        for (0..20) |i| {
-            const d = drv8301_cmd.transmit(0x8800) orelse 0xDEAD;
-            log_line("[spi] {d}: cmd {X} dummy {X}\r\n", .{ i, info.drv_cmd_reply, d });
-            clocks.delay_ms(1);
-        }
+        var cr1 = mem_ld(spi3_base + spi_cr1);
+        cr1 &= ~@as(u32, 0b11);
+        cr1 |= 0b01; // back to cpol 0, cpha 1
+        mem_st(spi3_base + spi_cr1, cr1);
     }
 
     info.drv_sr1 = drv8301_cmd.read(0x0) orelse 0xDEAD; // status register 1
@@ -2652,6 +2662,7 @@ const drv8301_cmd = packed struct(u16) {
         // split will drive the wrong half. That would leave the select idle
         // forever while every status register still reads back correct.
         mem_st(gpioc_bssr, 1 << (13 + 16)); // nSCS low: clear PC13
+        clocks.delay_us(2); // give the driver its select setup time
         // Both words are kept. The driver is full duplex, so the answer to a read
         // may well be in the frame that carries the command rather than in the
         // dummy after it, and taking only one of them has been a guess all along.
@@ -2659,6 +2670,7 @@ const drv8301_cmd = packed struct(u16) {
         mem_st(gpioc_bssr, 1 << 13); // nSCS high: set PC13
         mem_st(gpioc_bssr, 1 << (13 + 16)); // nSCS low
         const x = spi_transmit(0xFFFF);
+        clocks.delay_us(2); // and its hold time
         mem_st(gpioc_bssr, 1 << 13); // nSCS high
         return x;
     }
