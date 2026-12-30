@@ -743,7 +743,7 @@ pub fn main() !void {
             // offset while current flows elsewhere is not measuring a phase at
             // all, it is measuring nothing, and no arithmetic downstream can
             // recover from that.
-            log_line("[hold] axis {d} at {d} mV: currents A/B/C {d}/{d}/{d} mA, raw {d}/{d} (offset {d}/{d}), ccr {d}/{d}/{d} of {d}\r\n", .{
+            log_line("[hold] axis {d} at {d} mV: currents A/B/C {d}/{d}/{d} mA, raw {d}/{d} (offset {d}/{d}), pp {d}/{d} mA, ccr {d}/{d}/{d} of {d}\r\n", .{
                 build_options.calhold,
                 set_mv,
                 ia_ma,
@@ -753,6 +753,8 @@ pub fn main() !void {
                 @atomicLoad(u32, &telemetry.raw_b, .monotonic),
                 @as(u32, @intFromFloat(finite(current_offset_counts[0], 0.0) + 0.5)),
                 @as(u32, @intFromFloat(finite(current_offset_counts[1], 0.0) + 0.5)),
+                @atomicLoad(u32, &telemetry.ia_pp, .monotonic),
+                @atomicLoad(u32, &telemetry.ib_pp, .monotonic),
                 @atomicLoad(u32, &telemetry.ccr_a, .monotonic),
                 @atomicLoad(u32, &telemetry.ccr_b, .monotonic),
                 @atomicLoad(u32, &telemetry.ccr_c, .monotonic),
