@@ -265,6 +265,7 @@ const block = struct {
 const info = struct {
     var calib_pre: ?[2]u16 = null;
     var calib_post: [2]u16 = .{ 0, 0 };
+    var drv_cmd_reply: u16 = 0;
     var drv_sr1: u16 = 0;
     var drv_cr1: u16 = 0;
     var drv_cr2: u16 = 0;
@@ -405,30 +406,6 @@ pub fn main() !void {
     spi_init(cm.SPI3);
     log_line("[boot] step 2/7: drv8301 pins + spi3 init done\r\n", .{});
 
-    // Which bits of the control registers the driver will actually hold. Write a
-    // value, read it back, and compare: a register that returns what was written
-    // accepts that bit pattern, one that returns something else rejected it or
-    // holds it as read only. This runs before the timer and the bridge start, so
-    // nothing is switching while the gate settings are being moved around.
-    {
-        const probes = [_]struct { reg: u4, value: u11, name: []const u8 }{
-            .{ .reg = 0x2, .value = 0x7FF, .name = "cr1 <- 7FF" },
-            .{ .reg = 0x2, .value = 0x000, .name = "cr1 <- 000" },
-            .{ .reg = 0x2, .value = 0x17A, .name = "cr1 <- 17A" },
-            .{ .reg = 0x3, .value = 0x7FF, .name = "cr2 <- 7FF" },
-            .{ .reg = 0x3, .value = 0x000, .name = "cr2 <- 000" },
-            .{ .reg = 0x3, .value = 0x008, .name = "cr2 <- 008" },
-        };
-        for (probes) |p| {
-            _ = drv8301_cmd.write(p.reg, p.value);
-            clocks.delay_us(50);
-            const a = drv8301_cmd.read(p.reg) orelse 0xDEAD;
-            clocks.delay_us(50);
-            const b = drv8301_cmd.read(p.reg) orelse 0xDEAD;
-            log_line("[spi] {s}: reads {X} then {X}\r\n", .{ p.name, a, b });
-        }
-    }
-
     // The analog inputs, wired the way this board's reference firmware wires
     // them. This is an ODrive v3.6 design (ODESC v4.2), and its current sensing
     // is not what the old lines here assumed: phase A has no shunt at all, PC0
@@ -495,6 +472,38 @@ pub fn main() !void {
     clocks.delay_us(40);
     cm.GPIOB.ODR.ODR12 = 1;
     clocks.delay_ms(10);
+
+    // Now that the driver is enabled, ask the same questions again - both words of
+    // every exchange, and which values the control registers will hold - because at
+    // step 2 the chip was still off and could only answer with zeros.
+    {
+        const reads = [_]struct { frame: u16, name: []const u8 }{
+            .{ .frame = 0x8000, .name = "sr1" },
+            .{ .frame = 0x8800, .name = "sr2" },
+            .{ .frame = 0x9000, .name = "cr1" },
+            .{ .frame = 0x9800, .name = "cr2" },
+        };
+        for (reads) |r| {
+            const dummy = drv8301_cmd.transmit(r.frame) orelse 0xDEAD;
+            log_line("[spi] read {s}: command word {X}, dummy word {X}\r\n", .{ r.name, info.drv_cmd_reply, dummy });
+        }
+        const probes = [_]struct { reg: u4, value: u16, name: []const u8 }{
+            .{ .reg = 0x2, .value = 0x7FF, .name = "cr1 <- 7FF" },
+            .{ .reg = 0x2, .value = 0x000, .name = "cr1 <- 000" },
+            .{ .reg = 0x2, .value = 0x17A, .name = "cr1 <- 17A" },
+            .{ .reg = 0x3, .value = 0x7FF, .name = "cr2 <- 7FF" },
+            .{ .reg = 0x3, .value = 0x000, .name = "cr2 <- 000" },
+            .{ .reg = 0x3, .value = 0x008, .name = "cr2 <- 008" },
+        };
+        for (probes) |p| {
+            _ = drv8301_cmd.write(p.reg, @truncate(p.value));
+            clocks.delay_us(100);
+            const first = drv8301_cmd.read(p.reg) orelse 0xDEAD;
+            const cmd1 = info.drv_cmd_reply;
+            const second = drv8301_cmd.read(p.reg) orelse 0xDEAD;
+            log_line("[spi] {s}: command {X} dummy {X} | command {X} dummy {X}\r\n", .{ p.name, cmd1, first, info.drv_cmd_reply, second });
+        }
+    }
 
     info.drv_sr1 = drv8301_cmd.read(0x0) orelse 0xDEAD; // status register 1
     info.drv_sr2 = drv8301_cmd.read(0x1) orelse 0xDEAD; // status register 2
@@ -2649,7 +2658,10 @@ const drv8301_cmd = packed struct(u16) {
         // split will drive the wrong half. That would leave the select idle
         // forever while every status register still reads back correct.
         mem_st(gpioc_bssr, 1 << (13 + 16)); // nSCS low: clear PC13
-        _ = spi_transmit(frame);
+        // Both words are kept. The driver is full duplex, so the answer to a read
+        // may well be in the frame that carries the command rather than in the
+        // dummy after it, and taking only one of them has been a guess all along.
+        info.drv_cmd_reply = spi_transmit(frame) orelse 0xDEAD;
         mem_st(gpioc_bssr, 1 << 13); // nSCS high: set PC13
         mem_st(gpioc_bssr, 1 << (13 + 16)); // nSCS low
         const x = spi_transmit(0xFFFF);
