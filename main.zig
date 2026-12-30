@@ -2762,13 +2762,17 @@ const drv8301_cmd = packed struct(u16) {
     /// to cr2 never took, so the amplifiers sat at the power-on default of 10
     /// while everything downstream was scaled for 40.
     fn transmit(frame: u16) ?u16 {
-        // One select for both words. The driver puts its answer in the frame
-        // after the command, and whether it counts frames by nSCS edges or by
-        // clock bursts is not documented here; keeping the select low across the
-        // pair covers both readings of it, and the earlier split into two
-        // selects returned nothing but zeros.
+        // Two selects, one per word, which is how the board's own firmware frames
+        // this bus and how it gets an answer: lower the select, clock the command,
+        // raise it, lower it again, clock a dummy, and the dummy's transfer is the
+        // one that carries the reply. Holding the select low across both words
+        // instead - which this firmware has been doing since it was moved back to
+        // these pins - reads the reply frame's own gap and returns zero, and that
+        // is exactly the zero every log since then has shown.
         cm.GPIOC.BSRR.BR13 = 1; // nSCS low
         _ = spi_transmit(frame);
+        cm.GPIOC.BSRR.BS13 = 1; // nSCS high
+        cm.GPIOC.BSRR.BR13 = 1; // nSCS low
         const x = spi_transmit(0xFFFF);
         cm.GPIOC.BSRR.BS13 = 1; // nSCS high
         if (spi_n < spi_log.len) {
