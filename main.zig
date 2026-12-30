@@ -369,7 +369,9 @@ pub fn main() !void {
     // code that can be bisected, not a difference in hardware that cannot.
     {
         const r = refdrv.read();
-        log_line("[ref] oracle: sr1={X} sr2={X} cr1={X} cr2={X}\r\n", .{ r[0], r[1], r[2], r[3] });
+        log_line("[ref] oracle: sr1={X} sr2={X} cr1={X} cr2={X} fail={d}\r\n", .{ r[0], r[1], r[2], r[3], refdrv.fail });
+        const mm = refdrv.mismatch();
+        log_line("[ref] struct vs raw: cr1 {X}/{X}, sr {X}/{X}, bsrr {X}/{X}\r\n", .{ mm[0], mm[1], mm[2], mm[3], mm[4], mm[5] });
     }
 
 
@@ -2815,12 +2817,18 @@ const drv8301_cmd = packed struct(u16) {
         // instead - which this firmware has been doing since it was moved back to
         // these pins - reads the reply frame's own gap and returns zero, and that
         // is exactly the zero every log since then has shown.
-        cm.GPIOC.BSRR.BR13 = 1; // nSCS low
+        // The select is driven through BSRR at its raw address rather than
+        // through the register description's fields. BSRR is not a normal
+        // register - the low half sets bits and the high half clears them - and a
+        // description that orders its fields by pin number instead of by that
+        // split will drive the wrong half. That would leave the select idle
+        // forever while every status register still reads back correct.
+        mem_st(gpioc_bssr, 1 << (13 + 16)); // nSCS low: clear PC13
         _ = spi_transmit(frame);
-        cm.GPIOC.BSRR.BS13 = 1; // nSCS high
-        cm.GPIOC.BSRR.BR13 = 1; // nSCS low
+        mem_st(gpioc_bssr, 1 << 13); // nSCS high: set PC13
+        mem_st(gpioc_bssr, 1 << (13 + 16)); // nSCS low
         const x = spi_transmit(0xFFFF);
-        cm.GPIOC.BSRR.BS13 = 1; // nSCS high
+        mem_st(gpioc_bssr, 1 << 13); // nSCS high
         if (spi_n < spi_log.len) {
             spi_log[spi_n] = .{ frame, x orelse 0xDEAD, @truncate(mem_ld(spi3_base + spi_sr)) };
             spi_n += 1;
@@ -2855,6 +2863,7 @@ fn spi_init(spi: type) void {
 }
 
 const spi3_base: usize = 0x40003C00;
+const gpioc_bssr: usize = 0x40020818;
 const spi_cr1: usize = 0x00;
 const spi_sr: usize = 0x08;
 const spi_dr: usize = 0x0C;

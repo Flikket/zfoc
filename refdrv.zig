@@ -22,12 +22,57 @@ fn spiInit(spi: type) void {
     spi.CR1.SPE = 1;
 }
 
+/// Set by the last transfer: 0 answered, 1 no TXE, 2 stuck busy, 3 no RXNE.
+pub var fail: u8 = 0;
+
 fn spiTransmit(spi: type, tx: u16) u16 {
-    while (spi.SR.TXE == 0) {}
+    var t: u32 = 0;
+    while (spi.SR.TXE == 0) {
+        t += 1;
+        if (t > 2_000_000) {
+            fail = 1;
+            return 0;
+        }
+    }
     spi.DR.DR = tx;
-    while (spi.SR.BSY == 1) {}
-    while (spi.SR.RXNE == 0) {}
+    t = 0;
+    while (spi.SR.BSY == 1) {
+        t += 1;
+        if (t > 2_000_000) {
+            fail = 2;
+            return 0;
+        }
+    }
+    t = 0;
+    while (spi.SR.RXNE == 0) {
+        t += 1;
+        if (t > 2_000_000) {
+            fail = 3;
+            return 0;
+        }
+    }
     return spi.DR.*.DR;
+}
+
+/// What the struct fields say the registers hold, next to what the same
+/// addresses hold when read raw. If the two disagree, the field offsets in the
+/// register description are wrong, and every write through them lands somewhere
+/// else - which is a silent way to configure nothing.
+pub fn mismatch() [6]u32 {
+    const base: usize = 0x40003C00;
+    const ld = struct {
+        fn f(a: usize) u32 {
+            return @as(*const volatile u32, @ptrFromInt(a)).*;
+        }
+    }.f;
+    return .{
+        @bitCast(cm.SPI3.CR1.*),
+        ld(base + 0x00),
+        @bitCast(cm.SPI3.SR.*),
+        ld(base + 0x08),
+        @bitCast(cm.GPIOC.BSRR.*),
+        ld(0x40020818),
+    };
 }
 
 fn cmd(frame: u16) u16 {
