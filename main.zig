@@ -738,7 +738,7 @@ pub fn main() !void {
             // Signed: calv is negative for the low directions, and an unsigned
             // conversion of a negative number is undefined behaviour, which on
             // this target hung the board rather than printing a wrong number.
-            const set_mv: i32 = @intFromFloat(finite(build_options.calv * 1000.0, 0.0) + 0.5);
+            const set_mv: i32 = @intFromFloat(@round(finite(build_options.calv * 1000.0, 0.0)));
             log_line("[hold] axis {d} at {d} mV: currents A/B/C {d}/{d}/{d} mA, ccr {d}/{d}/{d} of {d}\r\n", .{
                 build_options.calhold,
                 set_mv,
