@@ -405,6 +405,24 @@ pub fn main() !void {
     spi_init(cm.SPI3);
     log_line("[boot] step 2/7: drv8301 pins + spi3 init done\r\n", .{});
 
+    // Read back what the pin and peripheral configuration actually landed as. The
+    // call sequence matches the board's own firmware line for line, so if the wires
+    // are right and the driver is still silent, the remaining explanation is that
+    // the field offsets used here do not point where the names say. Expected for
+    // PC10/11/12 at alternate function 6 and PC13 as output, with the select high:
+    //   moder 04A00000, afrh 00066600, ospeedr 00003F00, odr 00002000
+    {
+        const moder: u32 = @bitCast(cm.GPIOC.MODER.*);
+        const afrh: u32 = @bitCast(cm.GPIOC.AFRH.*);
+        const ospd: u32 = @bitCast(cm.GPIOC.OSPEEDR.*);
+        const odr: u32 = @bitCast(cm.GPIOC.ODR.*);
+        log_line("[pins] moder={X} afrh={X} ospeedr={X} odr={X}\r\n", .{ moder, afrh, ospd, odr });
+        const cr1: u32 = mem_ld(spi3_base + spi_cr1);
+        const cr2: u32 = mem_ld(spi3_base + 0x04);
+        const apb1: u32 = @bitCast(cm.RCC.APB1ENR.*);
+        log_line("[pins] spi3 cr1={X} cr2={X} (want SPE=bit6, MSTR=bit2, SSM=bit9, SSI=bit8, BR=111) apb1enr={X}\r\n", .{ cr1, cr2, apb1 });
+    }
+
     // The reference build talks to the driver here, with nothing else running:
     // its spi_init, its enable, two writes and then its reads all happen before
     // the pwm and the adc are touched. This firmware has been doing it at step 5,
