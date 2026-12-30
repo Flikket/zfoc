@@ -40,6 +40,12 @@ pub fn build(b: *std.Build) !void {
     opts.addOption(bool, "cal", cal);
     const calv = b.option(f32, "calv", "calibration amplitude in volts (default 2.0)") orelse 2.0;
     opts.addOption(f32, "calv", calv);
+    // Hold a steady vector along one axis instead of pulsing, and print all three
+    // currents. Answers whether a leg that carries nothing during a 300 us pulse
+    // carries current when the vector is simply held - a bootstrap that never
+    // charges looks exactly like a dead phase in the pulsed path only.
+    const calhold = b.option(i32, "calhold", "hold a steady vector along this axis (-1 off)") orelse -1;
+    opts.addOption(i32, "calhold", calhold);
 
     // Bridge parked at exactly 50 percent, nothing switching, no pulses. Three
     // phase outputs then sit at half the bus and can be compared with a

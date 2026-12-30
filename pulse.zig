@@ -216,6 +216,10 @@ pub const Prober = struct {
     /// The other level of the hold: 0 for a unipolar square, -hold_volts for a
     /// bipolar one.
     hold_second: f32 = 0.0,
+    /// Which axis the hold modes drive. The bootstrap of a high side is charged
+    /// only while that leg's low side is on, so whether a vector can even be
+    /// held along B says whether B's bootstrap is alive.
+    hold_axis: usize = 0,
     /// 0 holds one level, 1 alternates hold_volts and hold_second, 2 is the
     /// same alternation with the sign of a pulse.
     hold_mode: u8 = 0,
@@ -358,10 +362,10 @@ pub const Prober = struct {
                 const half: u32 = @max(self.hold_half, 1);
                 v = if ((self.tick / half) % 2 == 0) self.hold_volts else self.hold_second;
             }
-            self.hold_trace[self.hold_n % self.hold_trace.len] = axisCurrent(0, ia, ib);
+            self.hold_trace[self.hold_n % self.hold_trace.len] = axisCurrent(self.hold_axis, ia, ib);
             self.hold_n +%= 1;
             self.tick +%= 1;
-            return axisVolts(0, v);
+            return axisVolts(self.hold_axis, v);
         }
         const sub = self.subTicks();
         const cycle = 12 * sub;

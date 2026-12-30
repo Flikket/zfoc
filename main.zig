@@ -301,6 +301,11 @@ fn setup_timing() void {
 }
 
 pub fn main() !void {
+    if (build_options.calhold >= 0) {
+        prober.hold = true;
+        prober.hold_axis = @intCast(build_options.calhold);
+        prober.hold_volts = build_options.calv;
+    }
     if (build_options.cal) {
         prober.cfg.cal = true;
         prober.cfg.cal_volts = build_options.calv;
@@ -715,6 +720,19 @@ pub fn main() !void {
         const err = @atomicLoad(i32, &telemetry.err_milli, .monotonic);
         const hf_ma = @atomicLoad(u32, &telemetry.hf_ma, .monotonic);
         const ia_ma = @atomicLoad(i32, &telemetry.ia_ma, .monotonic);
+        if (build_options.calhold >= 0) {
+            // The three currents with a steady vector along one axis. A star load
+            // driven along A must read about I, -I/2, -I/2. A leg whose high side
+            // never turns on reads zero on its own axis instead.
+            const ib_ma_ = @atomicLoad(i32, &telemetry.ib_ma, .monotonic);
+            log_line("[hold] axis {d} at {d} mV: currents A/B/C {d}/{d}/{d} mA\r\n", .{
+                build_options.calhold,
+                @as(u32, @intFromFloat(finite(build_options.calv * 1000.0, 0.0) + 0.5)),
+                ia_ma,
+                ib_ma_,
+                -(ia_ma + ib_ma_),
+            });
+        }
         const ib_ma = @atomicLoad(i32, &telemetry.ib_ma, .monotonic);
         const ia_pp = @atomicLoad(u32, &telemetry.ia_pp, .monotonic);
         const ib_pp = @atomicLoad(u32, &telemetry.ib_pp, .monotonic);
