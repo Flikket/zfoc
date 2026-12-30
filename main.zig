@@ -490,6 +490,36 @@ pub fn main() !void {
     for (0..spi_n) |i| {
         log_line("[spi] {d}: tx {X} rx {X} sr {X}\r\n", .{ i, spi_log[i][0], spi_log[i][1], spi_log[i][2] });
     }
+    // Which pin is the driver actually talking on. SPI3 can sit on PC10/11/12 or
+    // on PB3/4/5, and this board is a clone of one that is documented both ways.
+    // A pin connected to a chip's output does not follow a pull-up or a pull-down;
+    // a pin that follows both is connected to nothing. That is a pinout test with
+    // no instrument.
+    {
+        const trials = [_]struct { up: u32, down: u32, name: []const u8 }{
+            .{ .up = 0, .down = 0, .name = "PB3 " },
+            .{ .up = 0, .down = 0, .name = "PB4 " },
+            .{ .up = 0, .down = 0, .name = "PB5 " },
+            .{ .up = 0, .down = 0, .name = "PC11" },
+        };
+        var res = trials;
+        {
+            const r = pinTrial(cm.GPIOB, 3);
+            res[0].up = r[0]; res[0].down = r[1];
+            const r4 = pinTrial(cm.GPIOB, 4);
+            res[1].up = r4[0]; res[1].down = r4[1];
+            const r5 = pinTrial(cm.GPIOB, 5);
+            res[2].up = r5[0]; res[2].down = r5[1];
+            const rc = pinTrial(cm.GPIOC, 11);
+            res[3].up = rc[0]; res[3].down = rc[1];
+        }
+        for (res) |t| {
+            log_line("[spi] pin {s}: pull up reads {d}, pull down reads {d} -> {s}\r\n", .{
+                t.name, t.up, t.down,
+                if (t.up == 1 and t.down == 0) "connected to nothing" else "driven, a live output",
+            });
+        }
+    }
     // Is MISO held low, or is it simply that no slave ever drives it? With the
     // chip select high nothing on the bus should be talking, so a pin that still
     // reads zero is a short or another device holding the line; a pin that reads
@@ -2666,6 +2696,25 @@ const spi_bsy: u32 = 1 << 7;
 /// Bounded SPI transfer, raw volatile access. Every wait has a timeout: an
 /// unresponsive slave (not powered, wrong mode, ...) must not be able to hang
 /// the firmware before the UART says anything.
+/// Set a pin to input with a pull-up, then a pull-down, and report both levels.
+/// A pin wired to a chip's push-pull output ignores both; a pin connected to
+/// nothing follows them.
+fn pinTrial(port: anytype, n: u5) [2]u32 {
+    const shift: u5 = 2 * n;
+    const mod_old = @as(u32, @bitCast(port.MODER.*)) & (@as(u32, 0b11) << shift);
+    const pu_old = @as(u32, @bitCast(port.PUPDR.*)) & (@as(u32, 0b11) << shift);
+    port.MODER.* = @bitCast(@as(u32, @bitCast(port.MODER.*)) & ~(@as(u32, 0b11) << shift));
+    port.PUPDR.* = @bitCast((@as(u32, @bitCast(port.PUPDR.*)) & ~(@as(u32, 0b11) << shift)) | (@as(u32, 0b01) << shift));
+    clocks.delay_us(20);
+    const up: u32 = (@as(u32, @bitCast(port.IDR.*)) >> n) & 1;
+    port.PUPDR.* = @bitCast((@as(u32, @bitCast(port.PUPDR.*)) & ~(@as(u32, 0b11) << shift)) | (@as(u32, 0b10) << shift));
+    clocks.delay_us(20);
+    const down: u32 = (@as(u32, @bitCast(port.IDR.*)) >> n) & 1;
+    port.MODER.* = @bitCast((@as(u32, @bitCast(port.MODER.*)) & ~(@as(u32, 0b11) << shift)) | mod_old);
+    port.PUPDR.* = @bitCast((@as(u32, @bitCast(port.PUPDR.*)) & ~(@as(u32, 0b11) << shift)) | pu_old);
+    return .{ up, down };
+}
+
 fn spi_transmit(tx: u16) ?u16 {
     var t: u32 = 100_000;
     while (mem_ld(spi3_base + spi_sr) & spi_txe == 0) {
