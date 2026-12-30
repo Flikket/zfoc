@@ -494,6 +494,35 @@ pub fn main() !void {
     info.drv_cr2 = drv8301_cmd.read(0x3) orelse 0xDEAD;
     log_line("[boot] drv8301 sr1={X} sr2={X} cr1={X} cr2={X} (DEAD = spi timeout, want cr1=550 cr2=8)\r\n", .{ info.drv_sr1, info.drv_sr2, info.drv_cr1, info.drv_cr2 });
 
+    // All four SPI modes, one after another, each reading status register 1.
+    // A chip that is alive but sampled on the wrong clock edge returns the same
+    // code for every frame - zeros on one edge, ones on the other - which is
+    // exactly what every log so far has shown. This says which edge is his,
+    // instead of another round of guessing.
+    {
+        const modes = [_]struct { cpol: u32, cpha: u32 }{
+            .{ .cpol = 0, .cpha = 0 },
+            .{ .cpol = 0, .cpha = 1 },
+            .{ .cpol = 1, .cpha = 0 },
+            .{ .cpol = 1, .cpha = 1 },
+        };
+        for (modes) |mo| {
+            var cr1 = mem_ld(spi3_base + spi_cr1);
+            cr1 &= ~(@as(u32, 0b11));
+            cr1 |= (mo.cpol << 1) | mo.cpha;
+            mem_st(spi3_base + spi_cr1, cr1);
+            clocks.delay_us(20);
+            const a = drv8301_cmd.transmit(0x8000) orelse 0xDEAD;
+            const b = drv8301_cmd.transmit(0x8800) orelse 0xDEAD;
+            const c = drv8301_cmd.transmit(0x9000) orelse 0xDEAD;
+            log_line("[spi] mode cpol={d} cpha={d}: sr1 {X}, sr2 {X}, cr1 {X}\r\n", .{ mo.cpol, mo.cpha, a, b, c });
+        }
+        var cr1 = mem_ld(spi3_base + spi_cr1);
+        cr1 &= ~(@as(u32, 0b11));
+        cr1 |= 0b01; // back to cpol 0, cpha 1
+        mem_st(spi3_base + spi_cr1, cr1);
+    }
+
     // Idle frames: whatever the chip put on the wire, eight clocks of 0xFFFF in
     // a row will shift it out and leave no doubt about whether MISO ever moves.
     for (0..8) |_| _ = drv8301_cmd.transmit(0xFFFF);
