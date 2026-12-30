@@ -311,6 +311,7 @@ pub fn main() !void {
         prober.hold_volts = build_options.calv;
     }
     prober.cfg.min_volts = build_options.minv;
+    prober.cfg.gap_ticks = build_options.gap;
     if (build_options.cal) {
         prober.cfg.cal = true;
         // Amplitude, so the sign of calv means nothing here: a negative calv is

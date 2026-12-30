@@ -39,6 +39,11 @@ pub fn build(b: *std.Build) !void {
     // Floor on the prober's pulse amplitude. Below the bridge's per phase knee a
     // pulse measures the knee, not the winding; measured on the bench, 2.0 V
     // measures nothing on two axes and 3.5 V measures all three alike.
+    // Ticks of zero volts between pulses. The pulses carry about 0.6 A on average
+    // at three volts, which is a brake you can feel with your hand on the
+    // carriage; a longer gap trades measurement rate for drag.
+    const gap = b.option(u32, "gap", "prober gap ticks between pulses (default 44)") orelse 44;
+    opts.addOption(u32, "gap", gap);
     const minv = b.option(f32, "minv", "prober minimum pulse amplitude in volts (default 3.0)") orelse 3.0;
     opts.addOption(f32, "minv", minv);
     const cal = b.option(bool, "cal", "prober calibration: fixed amplitude, L per chord length") orelse false;
