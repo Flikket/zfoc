@@ -346,6 +346,8 @@ pub const Prober = struct {
     crawl_v: f32 = 0.0,
     crawl_ramp: f32 = 0.0,
     crawl_ticks: u32 = 0,
+    /// Consecutive ticks with a failed fit, so one bad cycle does not stop it.
+    crawl_bad: u32 = 0,
     /// Set when a limit stopped the crawl: 1 rotor lost, 2 overcurrent, 3 time.
     crawl_stop: u8 = 0,
     /// Measured torque axis current and applied volts, for the log.
@@ -584,11 +586,22 @@ pub const Prober = struct {
         const i_beta = (i_a + 2.0 * i_b) * 0.5773503;
         const i_q = -@sin(angle) * i_alpha + @cos(angle) * i_beta;
         self.crawl_i = i_q;
-        if (!self.res.ok[0] and !self.res.ok[1] and !self.res.ok[2]) {
-            self.crawl_stop = 1;
-            return 0.0;
+        // Both guards wait for the fit to have run at all, and for a run of bad
+        // cycles rather than one. At boot `ok` is false because nothing has been
+        // measured yet, and the very first tick latched a rotor-lost stop before
+        // the first cycle had finished - the mode never started.
+        if (self.res.cycles > 20) {
+            if (!self.res.ok[0] and !self.res.ok[1] and !self.res.ok[2]) {
+                self.crawl_bad += 1;
+                if (self.crawl_bad > 2000) {
+                    self.crawl_stop = 1;
+                    return 0.0;
+                }
+            } else {
+                self.crawl_bad = 0;
+            }
         }
-        if (@abs(i_q) > 2.0 * cfg.crawl_amps + 0.5) {
+        if (self.res.cycles > 20 and @abs(i_q) > 2.0 * cfg.crawl_amps + 0.5) {
             self.crawl_stop = 2;
             return 0.0;
         }
