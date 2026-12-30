@@ -550,7 +550,10 @@ pub fn main() !void {
     @as(*u32, @ptrFromInt(0xE000E100)).* |= 1 << 27; // enable
     log_line("[boot] step 7/7: irq on, hfi running\r\n", .{});
 
-    if (build_options.prober) {
+    // Skipped when a hold is requested for the whole run: this block ends with
+    // prober.hold = false and would silently undo it, leaving the prober pulsing
+    // and the [hold] line printing the gap between pulses, which reads as zeros.
+    if (build_options.prober and build_options.calhold < 0) {
         // Hold a steady vector along phase A and read the current back, with the
         // interrupt running and writing the duty exactly as the pulses do. The
         // pulses on the bench produce one corrupted sample and zeros; this says
