@@ -211,11 +211,10 @@ pub const Config = struct {
     /// Which carrier to use.
     injection: Injection = .sine,
 
-    /// Rate at which `step()` is called, i.e. the PWM (= current sampling)
-    /// frequency. With TIM1 centre aligned (CMS = 2), ARR = 2099 and the 84 MHz
-    /// timer clock this is 20 kHz: 2 * 2100 / 84 MHz = 50 us per period. The
-    /// default is overwritten with the real rate in main.zig (observer_config).
-    sample_hz: f32 = 20_000.0,
+    /// Rate at which `step()` is called: the control interrupt rate. On the
+    /// board this is 40 kHz (measured, 4198 cycles at 168 MHz). The default is
+    /// overwritten with the real rate in main.zig (observer_config).
+    sample_hz: f32 = 40_000.0,
 
     /// Injection frequency: a few hundred Hz up to ~1.5 kHz. Must stay well
     /// below `sample_hz` and well above the electrical frequency of the

@@ -106,10 +106,10 @@ fn observer_config(sample_hz: f32) hfi.Config {
 
 const uart_baud: u32 = 115200;
 
-/// UART frame rate = isr_hz / telemetry_div (400 -> 50 Hz at 20 kHz).
+/// UART frame rate = isr_hz / telemetry_div (20 Hz at 40 kHz).
 var telemetry_div: u32 = 1000;
-/// Samples per stroke map line: a quarter of a second at 20 kHz.
-const map_window: u32 = 5000;
+/// Samples per stroke map line: a quarter of a second at the 40 kHz interrupt.
+const map_window: u32 = 10000;
 /// Last map sequence number that was printed, so each window prints once.
 var map_last_seq: u32 = 0xFFFF_FFFF;
 /// Consecutive quarter second windows in which nothing at all locked.
@@ -311,13 +311,18 @@ const info = struct {
 fn setup_timing() void {
     const timer_hz = clocks.timer1_hz();
 
-    // centre aligned: isr = timer / (2 * (ARR + 1))
+    // centre aligned: PWM = timer / (2 * (ARR + 1)), see isr_hz below
     var arr_f = timer_hz / (2.0 * target_isr_hz) - 1.0;
     if (arr_f < 199.0) arr_f = 199.0; // keep at least 200 counts of resolution
     if (arr_f > 4199.0) arr_f = 4199.0;
     pwm_arr = @intFromFloat(arr_f + 0.5);
 
-    isr_hz = timer_hz / (2.0 * @as(f32, @floatFromInt(pwm_arr + 1)));
+    // The interrupt rate, not the PWM rate: on this board the handler runs
+    // every timer / (ARR + 1), i.e. twice per PWM period at 20 kHz. Measured
+    // with the DWT cycle counter: 4198 cycles at 168 MHz = 25 us, which is
+    // 40 kHz. Every per-tick quantity (observer dt, vector step, telemetry
+    // divider) is in these ticks, so this value must be the real one.
+    isr_hz = timer_hz / @as(f32, @floatFromInt(pwm_arr + 1));
     telemetry_div = @intFromFloat(isr_hz / 20.0 + 0.5);
     if (telemetry_div == 0) telemetry_div = 1;
 

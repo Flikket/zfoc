@@ -46,12 +46,8 @@ pub const vec3 = hfi.vec3;
 
 pub const Config = struct {
     /// How often `step` is called, i.e. the PWM frequency.
-    /// This default is NOT the rate the firmware runs at, and nothing overrides
-    /// it at runtime yet. TIM1 is centre aligned (CMS = 2) with ARR 2099 on an
-    /// 84 MHz clock: 20 kHz, 8396 core cycles at 168 MHz. The 4198 cycles
-    /// (40 kHz) recorded earlier was from an edge aligned timer. If the real
-    /// rate is 20 kHz, every inductance here is half its real value. Open item,
-    /// see README (check the `isr` field of the [smo] line).
+    /// The control interrupt rate, 40 kHz on the board (measured: 4198 core
+    /// cycles at 168 MHz between two interrupts). Matches main.zig's isr_hz.
     sample_hz: f32 = 40_000.0,
 
     /// Starting amplitude of the small pulse. Each axis then adapts its own,
