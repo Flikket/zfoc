@@ -112,7 +112,7 @@ pub fn build(b: *std.Build) !void {
     const smo_k = b.option(f32, "smo_k", "SMO sliding gain in volts (default 2.5)") orelse 2.5;
     opts.addOption(f32, "smo_k", smo_k);
     // Nominal phase resistance, ohm, and inductance, microhenry, of the model.
-    const smo_r = b.option(f32, "smo_r", "SMO model phase resistance in ohm (default 1.0)") orelse 1.0;
+    const smo_r = b.option(f32, "smo_r", "SMO model phase resistance in ohm (default 0.1)") orelse 0.1;
     opts.addOption(f32, "smo_r", smo_r);
     const smo_luh = b.option(f32, "smo_luh", "SMO model phase inductance in microhenry (default 32)") orelse 32.0;
     opts.addOption(f32, "smo_luh", smo_luh);

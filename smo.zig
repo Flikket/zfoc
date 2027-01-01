@@ -135,7 +135,7 @@ pub const Config = struct {
 
     /// Nominal phase resistance [ohm] and inductance [H] of the model. The
     /// measured coreless windings are about 30 uH and 0.7 to 1.3 ohm.
-    r_ohm: f32 = 1.0,
+    r_ohm: f32 = 0.1,
     l_henry: f32 = 32e-6,
 
     /// Sliding gain [V]. It must exceed the back-EMF amplitude plus the bridge
@@ -301,7 +301,7 @@ fn coreless(theta: f32, omega: f32, emf_volts: f32) Motor {
     return .{
         .ld = 32e-6,
         .lq = 32e-6,
-        .rs = 1.0,
+        .rs = 0.1,
         .flux = if (omega != 0.0) emf_volts / @abs(omega) else 0.0,
         .theta = hfi.wrapTau(theta),
         .omega = omega,
