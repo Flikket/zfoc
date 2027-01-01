@@ -1060,7 +1060,12 @@ pub fn main() !void {
         const dmc = @atomicLoad(i32, &telemetry.demod_c, .monotonic);
         const dms = @atomicLoad(i32, &telemetry.demod_s, .monotonic);
 
-        if (!build_options.smo) log_line("pos: {d}.{d} err: {d} hf: {d} dmc: {d} dms: {d} rpp: {d} ia: {d} iapp: {d} ib: {d} ibpp: {d} ra: {d} rb: {d} ccr: {d} cpp: {d} nf: {d} miss: {d} ov: {d}\r\n", .{
+        if (build_options.angle_only) {
+            // The angle and nothing else, sent straight to the port: the
+            // electrical angle with -Dsmo, the inductance axis without it.
+            const a = if (build_options.smo) @atomicLoad(u32, &telemetry.smo_deg10, .monotonic) else deg10;
+            uart.blast(uart.USART2, std.fmt.bufPrint(&angle_buf, "pos: {d}.{d}\r\n", .{ a / 10, a % 10 }) catch "", uart_baud);
+        } else if (!build_options.smo) log_line("pos: {d}.{d} err: {d} hf: {d} dmc: {d} dms: {d} rpp: {d} ia: {d} iapp: {d} ib: {d} ibpp: {d} ra: {d} rb: {d} ccr: {d} cpp: {d} nf: {d} miss: {d} ov: {d}\r\n", .{
             deg10 / 10, deg10 % 10, err, hf_ma, dmc, dms, rpp, ia_ma, ia_pp, ib_ma, ib_pp, raw_a, raw_b, ccr, ccr_pp, nfault, misses, ov,
         });
     }
@@ -1562,7 +1567,16 @@ fn adc_read_timeout(adc_base: usize, iterations: u32) ?u16 {
 /// Boot/diagnostic output. Deliberately flag-free (paced blast, see uart.zig):
 /// during bring-up the text has to appear even if the USART status flags are
 /// unusable. ~117 us per character at 115200.
+var angle_buf: [32]u8 = undefined;
+
+/// Diagnostic text that does not go through log_line. Dropped under -Dangle_only.
+fn emit(text: []const u8, baud: u32) void {
+    if (build_options.angle_only) return;
+    uart.blast(uart.USART2, text, baud);
+}
+
 fn log_line(comptime fmt: []const u8, args: anytype) void {
+    if (build_options.angle_only) return;
     // Long enough for the verdicts: a truncated diagnosis is worse than none,
     // and "[line too long]" has already cost one round trip.
     var buf: [320]u8 = undefined;
@@ -1819,7 +1833,7 @@ fn sweep_log(p: SweepPoint) void {
     const i_pk = p.amps();
     const i_ma10: i32 = @intFromFloat(i_pk * 10_000.0 + 0.5);
     if (i_pk < 1e-3) {
-        uart.blast(uart.USART2, std.fmt.bufPrint(&buf,
+        emit(std.fmt.bufPrint(&buf,
             "[sweep] {d} mV @ {d} Hz @ {d} deg: ia {d}.{d} mA - no current (n {d} ra {d}..{d} pp {d}/{d} miss {d})\r\n",
             .{
                 mv, hz, deg,
@@ -1834,7 +1848,7 @@ fn sweep_log(p: SweepPoint) void {
     const z10: u32 = @intFromFloat(p.z() * 10.0 + 0.5);
     const r10: u32 = @intFromFloat(p.resistance() * 10.0 + 0.5);
     const l_uh: i32 = @intFromFloat(p.inductance() * 1e6);
-    uart.blast(uart.USART2, std.fmt.bufPrint(&buf,
+    emit(std.fmt.bufPrint(&buf,
         "[sweep] {d} mV @ {d} Hz @ {d} deg: ia {d}.{d} mA |Z| {d}.{d} R {d}.{d} Ohm L {d} uH (n {d} ra {d}..{d})\r\n",
         .{
             mv, hz, deg,
@@ -2630,7 +2644,7 @@ fn send_state() void {
     const cnt1 = mem_ld(tim1_base + tim1_cnt);
     const cnt2 = mem_ld(tim1_base + tim1_cnt);
 
-    uart.blast(uart.USART2, std.fmt.bufPrint(&buf,
+    emit(std.fmt.bufPrint(&buf,
         \\state: tim1 cr1={X} ccer={X} bdtr={X} cnt={d}->{d} arr={d}
         \\state: adc1 cr2={X} jsqr={X} | adc2 cr2={X} jsqr={X} | en_gate {d}
         \\
@@ -2658,7 +2672,7 @@ fn send_driver_state() void {
     const sr2 = drv8301_cmd.read(0x1) orelse 0xDEAD;
     const nf: u32 = if (mem_ld(gpiod_idr) & gpiod_nfault != 0) 1 else 0;
 
-    uart.blast(uart.USART2, std.fmt.bufPrint(&buf,
+    emit(std.fmt.bufPrint(&buf,
         "drv: nfault {d} sr1 {X} (frame {d} fault {d} gvdd_uv {d} pvdd_uv {d} otsd {d} otw {d} oc {X}) sr2 {X}\r\n",
         .{
             nf,                                                                sr1,
@@ -2684,7 +2698,7 @@ fn send_current_hint() void {
 fn send_banner() void {
     var buf: [640]u8 = undefined;
     const pre = info.calib_pre orelse .{ 0, 0 };
-    uart.blast(uart.USART2, std.fmt.bufPrint(&buf,
+    emit(std.fmt.bufPrint(&buf,
         \\=== zfoc HFI bring-up ===
         \\pwm arr {d} @ {d} Hz, vdc {d} V, current {d} x {d} uOhm = {d} mA/count
         \\inject {d} mV (vector) @ {d} Hz {s}, demod lpf {d} Hz, pll {d}/{d}

@@ -120,6 +120,11 @@ pub fn build(b: *std.Build) !void {
     // 1.5 V on this bridge; the observer models it, it does not remove it.
     const smo_knee = b.option(f32, "smo_knee", "bridge threshold per phase in volts, modelled by the SMO (default 1.2)") orelse 1.2;
     opts.addOption(f32, "smo_knee", smo_knee);
+    // Only the angle on the UART, as `pos: X.Y` at the telemetry rate. Every
+    // other line is dropped: boot, sweep, state, [smo], [map], warnings. The
+    // HardFault report goes through fault.zig and is not affected.
+    const angle_only = b.option(bool, "angle_only", "print only the position angle on the UART (pos: X.Y), drop everything else") orelse false;
+    opts.addOption(bool, "angle_only", angle_only);
 
     const optimize: std.builtin.OptimizeMode = if (debug) .Debug else .ReleaseFast;
     const tests = b.addTest(.{
