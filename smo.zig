@@ -129,6 +129,39 @@ pub fn appliedVolts(duties: vec3, vdc: f32, knee: f32) vec2 {
     return alphaBeta(bridgeVolts(phase, knee));
 }
 
+/// Causal median of the last three samples of one channel. On the bench a
+/// single bad ADC sample of about 2 A on phase B came every few hundred
+/// milliseconds; unfiltered, it reads as a back-EMF of 0.2 V and kicks the
+/// PLL. The median removes a lone sample and delays a step by one sample
+/// (25 us at 40 kHz).
+pub const Median3 = struct {
+    x1: f32 = 0.0,
+    x2: f32 = 0.0,
+
+    pub fn push(self: *Median3, x: f32) f32 {
+        const m = @max(@min(x, self.x1), @min(@max(x, self.x1), self.x2));
+        self.x2 = self.x1;
+        self.x1 = x;
+        return m;
+    }
+};
+
+test "median of three removes a lone spike and passes a step one sample late" {
+    var f = Median3{};
+    // steady 0.5 A with one 2.5 A glitch
+    const seq = [_]f32{ 0.5, 0.5, 0.5, 2.5, 0.5, 0.5 };
+    var out: [seq.len]f32 = undefined;
+    for (seq, 0..) |x, k| out[k] = f.push(x);
+    for (out[2..]) |y| try std.testing.expectApproxEqAbs(@as(f32, 0.5), y, 1e-6);
+
+    // a step from 0 to 1 A comes through one sample late
+    var g = Median3{};
+    try std.testing.expectEqual(@as(f32, 0.0), g.push(0.0));
+    try std.testing.expectEqual(@as(f32, 0.0), g.push(0.0));
+    try std.testing.expectEqual(@as(f32, 0.0), g.push(1.0));
+    try std.testing.expectEqual(@as(f32, 1.0), g.push(1.0));
+}
+
 pub const Config = struct {
     /// Rate at which `step` is called (the PWM / current sampling rate).
     sample_hz: f32 = 20_000.0,

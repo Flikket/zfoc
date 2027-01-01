@@ -146,6 +146,10 @@ const SmoWindow = struct {
     emf_max: f32 = 0.0,
 };
 var smo_win: SmoWindow = .{};
+/// Median of three on each measured phase current before the observer sees it:
+/// a lone bad ADC sample on phase B was kicking the PLL (see smo.Median3).
+var smo_med_a: smo.Median3 = .{};
+var smo_med_b: smo.Median3 = .{};
 /// Standstill inductance prober, used instead of the observer's carrier when
 /// `-Dprober` is on.
 var prober: pulse.Prober = pulse.Prober.init(.{}); // initialised in main() by setup_timing()
@@ -1306,10 +1310,13 @@ fn smo_tick(ia: f32, ib: f32) void {
     // The observer is given what the bridge applies after its dead zone, not
     // what was asked for, and the three currents with their sum taken from the
     // two that are measured.
+    const ia_f = smo_med_a.push(ia);
+    const ib_f = smo_med_b.push(ib);
     smo_obs.step(
-        smo.alphaBeta(.{ ia, ib, -(ia + ib) }),
+        smo.alphaBeta(.{ ia_f, ib_f, -(ia_f + ib_f) }),
         smo.appliedVolts(duty, vdc_live, build_options.smo_knee),
     );
+    // The window statistics use the raw samples: that is where the glitches show.
     smo_win.n += 1;
     smo_win.valid += @intFromBool(smo_obs.valid);
     smo_win.ia_min = @min(smo_win.ia_min, ia);
