@@ -146,6 +146,8 @@ const SmoWindow = struct {
     emf_max: f32 = 0.0,
     jumps: u32 = 0,
     prev_ib: f32 = 0.0,
+    ie_sum: [2]f32 = .{ 0.0, 0.0 },
+    z_sum: [2]f32 = .{ 0.0, 0.0 },
 };
 var smo_win: SmoWindow = .{};
 /// Median of three on each measured phase current before the observer sees it:
@@ -232,6 +234,12 @@ const telemetry = struct {
     /// on both converters (published with the misses, for the [smo] line).
     var smo_jumps: u32 = 0;
     var skew: u32 = 0;
+    /// Window means of the observer's current error and injection, in mA and mV
+    /// (alpha, beta). See [smo ie] on the serial line.
+    var smo_ie_a_ma: i32 = 0;
+    var smo_ie_b_ma: i32 = 0;
+    var smo_z_a_mv: i32 = 0;
+    var smo_z_b_mv: i32 = 0;
 };
 
 /// Values that the ISR keeps around between frames.
@@ -1008,6 +1016,15 @@ pub fn main() !void {
                     sskew,
                     sovr,
                 });
+                // Window means, same 0.25 s: ie is observer minus measured current.
+                // If ie stays far from zero, the model is not following the bench.
+                // z is the injection; its mean is the back-EMF part that is not R*ie.
+                log_line("[smo ie] window mean: ie alpha {d} mA beta {d} mA, z alpha {d} mV beta {d} mV\r\n", .{
+                    @atomicLoad(i32, &telemetry.smo_ie_a_ma, .monotonic),
+                    @atomicLoad(i32, &telemetry.smo_ie_b_ma, .monotonic),
+                    @atomicLoad(i32, &telemetry.smo_z_a_mv, .monotonic),
+                    @atomicLoad(i32, &telemetry.smo_z_b_mv, .monotonic),
+                });
             } else if (build_options.prober and prober.res.cycles == 0) {
                 if (parked_note == 0) {
                     parked_note = 1;
@@ -1334,6 +1351,10 @@ fn smo_tick(ia: f32, ib: f32) void {
     // The window statistics use the raw samples: that is where the glitches show.
     smo_win.n += 1;
     smo_win.valid += @intFromBool(smo_obs.valid);
+    smo_win.ie_sum[0] += smo_obs.ie[0];
+    smo_win.ie_sum[1] += smo_obs.ie[1];
+    smo_win.z_sum[0] += smo_obs.z[0];
+    smo_win.z_sum[1] += smo_obs.z[1];
     smo_win.ia_min = @min(smo_win.ia_min, ia);
     smo_win.ia_max = @max(smo_win.ia_max, ia);
     smo_win.ib_min = @min(smo_win.ib_min, ib);
@@ -1359,6 +1380,11 @@ fn smo_tick(ia: f32, ib: f32) void {
         @atomicStore(u32, &telemetry.smo_ib_swing_ma, @intFromFloat((smo_win.ib_max - smo_win.ib_min) * 1000.0 + 0.5), .monotonic);
         @atomicStore(u32, &telemetry.smo_emf_peak_mv, @intFromFloat(smo_win.emf_max * 1000.0 + 0.5), .monotonic);
         @atomicStore(u32, &telemetry.smo_jumps, smo_win.jumps, .monotonic);
+        const nf: f32 = @floatFromInt(n);
+        @atomicStore(i32, &telemetry.smo_ie_a_ma, @intFromFloat(@round(smo_win.ie_sum[0] / nf * 1000.0)), .monotonic);
+        @atomicStore(i32, &telemetry.smo_ie_b_ma, @intFromFloat(@round(smo_win.ie_sum[1] / nf * 1000.0)), .monotonic);
+        @atomicStore(i32, &telemetry.smo_z_a_mv, @intFromFloat(@round(smo_win.z_sum[0] / nf * 1000.0)), .monotonic);
+        @atomicStore(i32, &telemetry.smo_z_b_mv, @intFromFloat(@round(smo_win.z_sum[1] / nf * 1000.0)), .monotonic);
         @atomicStore(u32, &telemetry.skew, isr_diag.skew, .monotonic);
         smo_win = .{};
         isr_diag.map_seq +%= 1;

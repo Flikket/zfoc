@@ -247,6 +247,11 @@ pub const Observer = struct {
     err: f32 = 0.0,
     /// True when the back-EMF is above `min_emf_volts`, so theta is tracked.
     valid: bool = false,
+    /// Last current error i_hat - i_measured [A], and the last injection z [V].
+    /// Published as window means: a steady non-zero ie is the sign that the
+    /// model does not follow the measured current.
+    ie: vec2 = .{ 0.0, 0.0 },
+    z: vec2 = .{ 0.0, 0.0 },
 
     pub fn init(cfg: Config) Observer {
         const dt = 1.0 / cfg.sample_hz;
@@ -288,6 +293,8 @@ pub const Observer = struct {
         };
 
         // 2) back-EMF estimate: e = mean(z) + R * ie (see the header)
+        self.ie = ie;
+        self.z = z;
         const raw = z + @as(vec2, @splat(cfg.r_ohm)) * ie;
         self.e_hat += @as(vec2, @splat(self.lpf)) * (raw - self.e_hat);
 
