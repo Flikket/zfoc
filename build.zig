@@ -13,7 +13,8 @@ pub fn build(b: *std.Build) !void {
         }),
     } });
 
-    // ReleaseFast by default: the control interrupt has to fit in 25 us.
+    // ReleaseFast by default: the control interrupt has to fit in its 50 us
+    // period (20 kHz PWM).
     // Use -Ddebug=true to build an unoptimised image for gdb.
     const debug = b.option(bool, "debug", "build without optimisations (gdb)") orelse false;
     // The bench supply voltage. Every sweep voltage is commanded relative to it,
@@ -101,6 +102,25 @@ pub fn build(b: *std.Build) !void {
     // missed. Minus two volts along phase A: leg A low, legs B and C high.
     const holdneg = b.option(bool, "holdneg", "hold minus 2 V along phase A, nothing else") orelse false;
     opts.addOption(bool, "holdneg", holdneg);
+    // Sliding mode observer + PLL (smo.zig): the position estimate from the
+    // back-EMF instead of the inductance. HFI cannot work on this motor, see
+    // the README. The defaults are the bench values; see smo.zig for what each
+    // one does and how it is limited.
+    const smo_on = b.option(bool, "smo", "position from the sliding mode observer + PLL instead of HFI (default false)") orelse false;
+    opts.addOption(bool, "smo", smo_on);
+    // Sliding gain in volts: above the back-EMF amplitude plus the bridge error.
+    const smo_k = b.option(f32, "smo_k", "SMO sliding gain in volts (default 2.5)") orelse 2.5;
+    opts.addOption(f32, "smo_k", smo_k);
+    // Nominal phase resistance, ohm, and inductance, microhenry, of the model.
+    const smo_r = b.option(f32, "smo_r", "SMO model phase resistance in ohm (default 1.0)") orelse 1.0;
+    opts.addOption(f32, "smo_r", smo_r);
+    const smo_luh = b.option(f32, "smo_luh", "SMO model phase inductance in microhenry (default 32)") orelse 32.0;
+    opts.addOption(f32, "smo_luh", smo_luh);
+    // Bridge conduction threshold per phase, volts. Measured between 1.0 and
+    // 1.5 V on this bridge; the observer models it, it does not remove it.
+    const smo_knee = b.option(f32, "smo_knee", "bridge threshold per phase in volts, modelled by the SMO (default 1.2)") orelse 1.2;
+    opts.addOption(f32, "smo_knee", smo_knee);
+
     const optimize: std.builtin.OptimizeMode = if (debug) .Debug else .ReleaseFast;
     const tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -118,9 +138,18 @@ pub fn build(b: *std.Build) !void {
         }),
     });
     const run_pulse_tests = b.addRunArtifact(pulse_tests);
-    const test_step = b.step("test", "Run the observer and prober tests on the host");
+    const smo_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("smo.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+    const run_smo_tests = b.addRunArtifact(smo_tests);
+    const test_step = b.step("test", "Run the observer, SMO and prober tests on the host");
     test_step.dependOn(&run_tests.step);
     test_step.dependOn(&run_pulse_tests.step);
+    test_step.dependOn(&run_smo_tests.step);
 
     const elf = b.addExecutable(.{
         .name = exec_name,

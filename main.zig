@@ -26,6 +26,7 @@
 const std = @import("std");
 const cm = @import("f405_2.zig");
 const hfi = @import("hfi.zig");
+const smo = @import("smo.zig");
 const clocks = @import("clocks.zig");
 const uart = @import("uart.zig");
 const fault = @import("fault.zig");
@@ -77,6 +78,15 @@ const vbus_divider: f32 = 11.0;
 /// compile-time constant.
 var vdc_live: f32 = vdc;
 
+fn smo_config(sample_hz: f32) smo.Config {
+    return .{
+        .sample_hz = sample_hz,
+        .r_ohm = build_options.smo_r,
+        .l_henry = build_options.smo_luh * 1e-6,
+        .k_volts = build_options.smo_k,
+    };
+}
+
 fn observer_config(sample_hz: f32) hfi.Config {
     return .{
     .injection = if (build_options.square) .square else .sine,
@@ -122,6 +132,8 @@ const banner_period: u32 = 600;
 const pulse = @import("pulse.zig");
 
 var observer: hfi.Observer = undefined;
+/// Sliding mode observer + PLL (-Dsmo): the position estimate when it is on.
+var smo_obs: smo.Observer = undefined;
 /// Standstill inductance prober, used instead of the observer's carrier when
 /// `-Dprober` is on.
 var prober: pulse.Prober = pulse.Prober.init(.{}); // initialised in main() by setup_timing()
@@ -182,6 +194,14 @@ const telemetry = struct {
     var demod_s: i32 = 0;
     /// ADC conversions that timed out since reset.
     var adc_misses: u32 = 0;
+    /// SMO + PLL estimate (-Dsmo): rotor angle in tenths of a degree, the
+    /// commanded field angle in tenths of a degree, speed in mrad/s, back-EMF in
+    /// mV and whether the back-EMF was above its threshold.
+    var smo_deg10: u32 = 0;
+    var smo_field_deg10: i32 = 0;
+    var smo_omega_mrad: i32 = 0;
+    var smo_emf_mv: i32 = 0;
+    var smo_valid: u32 = 0;
 };
 
 /// Values that the ISR keeps around between frames.
@@ -537,7 +557,13 @@ pub fn main() !void {
 
     send_banner();
 
-    if (build_options.prober) {
+    if (build_options.smo) {
+        log_line("[boot] SMO + PLL position estimate (-Dsmo): back-EMF of the carriage, no carrier and no saliency. Open loop vector {d} Hz, {d} mV amplitude (0 Hz: no drive, move the carriage by hand).\r\n", .{
+            @as(u32, @intFromFloat(build_options.vector + 0.5)),
+            @as(u32, @intFromFloat(build_options.vamp * 1000.0 + 0.5)),
+        });
+        log_line("[boot] [smo] lines: rotor angle, field angle, speed, back-EMF. valid 0 means the back-EMF is under its threshold and the angle is held.\r\n", .{});
+    } else if (build_options.prober) {
         const c = prober.cfg;
         log_line("[boot] STANDSTILL PROBER: no carrier. Pulses along three phase axes, {d} ticks each, amplitudes adapted around {d}/{d} mV.\r\n", .{
             c.on_ticks,
@@ -596,7 +622,8 @@ pub fn main() !void {
     // TIM1_CC is IRQ 27: NVIC_IPR[27] = 0xE000E400 + 27, bit 27 of ISER0
     @as(*u8, @ptrFromInt(0xE000E41B)).* = 0x20; // priority
     @as(*u32, @ptrFromInt(0xE000E100)).* |= 1 << 27; // enable
-    log_line("[boot] step 7/7: irq on, hfi running\r\n", .{});
+    smo_obs = smo.Observer.init(smo_config(isr_hz));
+    log_line("[boot] step 7/7: irq on, {s} running\r\n", .{if (build_options.smo) "smo" else "hfi"});
 
     // Skipped when a hold is requested for the whole run: this block ends with
     // prober.hold = false and would silently undo it, leaving the prober pulsing
@@ -604,7 +631,7 @@ pub fn main() !void {
     if (build_options.crawl > 0.0) {
         log_line("[crawl] slow pass: the torque axis current is regulated against the driver's real 40 V/V gain now, so the number in the log is the current. The stop guards are a lost rotor, twice the target, and the tick budget; a run is twenty seconds at most.\r\n", .{});
     }
-    if (build_options.prober and build_options.calhold < 0) {
+    if (build_options.prober and build_options.calhold < 0 and !build_options.smo) {
         // Hold a steady vector along phase A and read the current back, with the
         // interrupt running and writing the duty exactly as the pulses do. The
         // pulses on the bench produce one corrupted sample and zeros; this says
@@ -737,7 +764,7 @@ pub fn main() !void {
 
         if (seen % banner_period == 0) send_banner();
 
-        {
+        if (!build_options.smo) {
             const d10 = @atomicLoad(u32, &telemetry.angle_deg10, .monotonic) % 3600;
             const e = @atomicLoad(i32, &telemetry.err_milli, .monotonic);
             // The PLL needs time to pull in, so the first half of the window is
@@ -905,7 +932,29 @@ pub fn main() !void {
                 log_line("[pulse] axis A, low amplitude: {d} ticks of pulse, then the gap. The first block is the sum (phase A), the second is phase B alone, then the compare register.\r\n", .{prober.cfg.on_ticks});
                 log_line("[pulse] the winding is symmetric, so on an A pulse phase B must be half the sum and of the opposite sign. If it is not, the two shunts are not being sampled at the same instant and the sum is an error, not a current.\r\n", .{});
             }
-            if (build_options.prober and prober.res.cycles == 0) {
+            if (build_options.smo) {
+                const sd = @atomicLoad(u32, &telemetry.smo_deg10, .monotonic);
+                const sf = @atomicLoad(i32, &telemetry.smo_field_deg10, .monotonic);
+                const sw = @atomicLoad(i32, &telemetry.smo_omega_mrad, .monotonic);
+                const se = @atomicLoad(i32, &telemetry.smo_emf_mv, .monotonic);
+                const sv = @atomicLoad(u32, &telemetry.smo_valid, .monotonic);
+                // Rotor angle in tenths of a degree, the field in whole degrees,
+                // speed in rad/s (from mrad/s), back-EMF in mV. The rotor angle is
+                // in the frame of the applied voltages: what matters is how it
+                // moves, since its offset against the track is fixed.
+                // isr is the measured control period in core cycles: 8396 at
+                // 168 MHz means 20 kHz, 4198 means 40. The observer's dt is the
+                // nominal rate, so this is the number to check it against.
+                log_line("[smo] rotor {d}.{d} deg, field {d} deg, speed {d} rad/s, emf {d} mV, valid {d}, isr {d} cyc\r\n", .{
+                    sd / 10,
+                    sd % 10,
+                    @divTrunc(sf, 10),
+                    @divTrunc(sw, 1000),
+                    se,
+                    sv,
+                    isr_diag.period_cyc,
+                });
+            } else if (build_options.prober and prober.res.cycles == 0) {
                 if (parked_note == 0) {
                     parked_note = 1;
                     log_line("[ind] the prober has not completed a single cycle. This build parks the bridge, so the numbers that used to appear here were the default zeros and meant nothing. Flash the plain build to measure.\r\n", .{});
@@ -986,7 +1035,7 @@ pub fn main() !void {
                     lp / 10, lp % 10, me, at2 / 10, at2 % 10, car,
                 });
             }
-            if (!build_options.prober) {
+            if (!build_options.prober and !build_options.smo) {
                 if (lp >= 100) {
                     no_lock_windows = 0;
                 } else {
@@ -1011,7 +1060,7 @@ pub fn main() !void {
         const dmc = @atomicLoad(i32, &telemetry.demod_c, .monotonic);
         const dms = @atomicLoad(i32, &telemetry.demod_s, .monotonic);
 
-        log_line("pos: {d}.{d} err: {d} hf: {d} dmc: {d} dms: {d} rpp: {d} ia: {d} iapp: {d} ib: {d} ibpp: {d} ra: {d} rb: {d} ccr: {d} cpp: {d} nf: {d} miss: {d} ov: {d}\r\n", .{
+        if (!build_options.smo) log_line("pos: {d}.{d} err: {d} hf: {d} dmc: {d} dms: {d} rpp: {d} ia: {d} iapp: {d} ib: {d} ibpp: {d} ra: {d} rb: {d} ccr: {d} cpp: {d} nf: {d} miss: {d} ov: {d}\r\n", .{
             deg10 / 10, deg10 % 10, err, hf_ma, dmc, dms, rpp, ia_ma, ia_pp, ib_ma, ib_pp, raw_a, raw_b, ccr, ccr_pp, nfault, misses, ov,
         });
     }
@@ -1093,6 +1142,11 @@ pub fn tim1cc_handler() void {
     // voltage the modulation asks for.
     if (vbus > 6.0 and vbus < 30.0) vdc_live = vbus;
     block.update(ia, ib);
+
+    if (build_options.smo) {
+        smo_tick(ia, ib);
+        return;
+    }
 
     if (build_options.prober) {
         if (build_options.holdneg) {
@@ -1189,6 +1243,49 @@ pub fn tim1cc_handler() void {
     if (cm.TIM1.SR.CC4IF == 1) isr_diag.overruns +%= 1;
 
     if (isr_ticks % telemetry_div == 0) publish_telemetry();
+}
+
+/// SMO + PLL position estimate (smo.zig), one call per control period. The
+/// voltage is the open loop vector of -Dvector when one is asked for, and zero
+/// otherwise: with zero voltage the observer only sees the back-EMF of a
+/// carriage moved by hand, which is the first thing to check on the bench.
+fn smo_tick(ia: f32, ib: f32) void {
+    var v_abc = hfi.vec3{ 0.0, 0.0, 0.0 };
+    if (build_options.vector > 0.0) {
+        vec_theta += 2.0 * std.math.pi * build_options.vector / isr_hz;
+        if (vec_theta > std.math.pi) vec_theta -= 2.0 * std.math.pi;
+        if (vec_theta < -std.math.pi) vec_theta += 2.0 * std.math.pi;
+        vec_ticks +%= 1;
+        // Same phase mapping as pulse.angleVolts, with the fast sin/cos: the
+        // builtins are soft-float double inside on this core.
+        const sc = hfi.sinCos(vec_theta);
+        v_abc = hfi.inv_clarke(.{ sc.c * build_options.vamp, sc.s * build_options.vamp });
+    }
+    const duty = hfi.svpwm(v_abc, vdc_live);
+    set_duty(duty);
+    // The observer is given what the bridge applies after its dead zone, not
+    // what was asked for, and the three currents with their sum taken from the
+    // two that are measured.
+    smo_obs.step(
+        smo.alphaBeta(.{ ia, ib, -(ia + ib) }),
+        smo.appliedVolts(duty, vdc_live, build_options.smo_knee),
+    );
+
+    if (isr_ticks % telemetry_div == 0) {
+        const deg = finite(smo_obs.angleDeg(), 0.0);
+        @atomicStore(u32, &telemetry.smo_deg10, @intFromFloat(deg * 10.0 + 0.5), .monotonic);
+        const field = finite(vec_theta * (180.0 / std.math.pi), 0.0);
+        @atomicStore(i32, &telemetry.smo_field_deg10, milli(field * 0.01), .monotonic);
+        @atomicStore(i32, &telemetry.smo_omega_mrad, milli(finite(smo_obs.omega, 0.0)), .monotonic);
+        @atomicStore(i32, &telemetry.smo_emf_mv, milli(finite(smo_obs.emf, 0.0)), .monotonic);
+        @atomicStore(u32, &telemetry.smo_valid, @intFromBool(smo_obs.valid), .monotonic);
+        publish_telemetry();
+    }
+    if (isr_ticks % (5 * telemetry_div) == 0) {
+        isr_diag.map_seq +%= 1;
+        @atomicStore(u32, &telemetry.map_seq, isr_diag.map_seq, .monotonic);
+    }
+    if (cm.TIM1.SR.CC4IF == 1) isr_diag.overruns +%= 1;
 }
 
 fn publish_telemetry() void {

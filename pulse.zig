@@ -46,11 +46,12 @@ pub const vec3 = hfi.vec3;
 
 pub const Config = struct {
     /// How often `step` is called, i.e. the PWM frequency.
-    /// The real interrupt rate, measured on the board from the core cycle
-    /// counter: 4198 cycles at 168 MHz. The timer was configured centre aligned
-    /// at 20 kHz but counts edge aligned, so the period is 2100/84 MHz = 25 us
-    /// and every slope was divided by twice the time it took. Every inductance
-    /// was therefore twice its real value.
+    /// This default is NOT the rate the firmware runs at, and nothing overrides
+    /// it at runtime yet. TIM1 is centre aligned (CMS = 2) with ARR 2099 on an
+    /// 84 MHz clock: 20 kHz, 8396 core cycles at 168 MHz. The 4198 cycles
+    /// (40 kHz) recorded earlier was from an edge aligned timer. If the real
+    /// rate is 20 kHz, every inductance here is half its real value. Open item,
+    /// see README (check the `isr` field of the [smo] line).
     sample_hz: f32 = 40_000.0,
 
     /// Starting amplitude of the small pulse. Each axis then adapts its own,
