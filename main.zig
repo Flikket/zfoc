@@ -154,6 +154,10 @@ var smo_win: SmoWindow = .{};
 /// Median of three on each measured phase current before the observer sees it:
 /// a bad ADC sample on phase B was kicking the PLL (see smo.Median5).
 var smo_med_a: smo.Median5 = .{};
+/// Last commanded phase voltages, the duty that went to the timer, and the bus
+/// voltage, written every tick in smo_tick and published at each window.
+var smo_last_cmd: smo.vec3 = .{ 0.0, 0.0, 0.0 };
+var smo_last_duty: smo.vec3 = .{ 0.5, 0.5, 0.5 };
 var smo_med_b: smo.Median5 = .{};
 /// Standstill inductance prober, used instead of the observer's carrier when
 /// `-Dprober` is on.
@@ -244,6 +248,10 @@ const telemetry = struct {
     /// Window mean of the measured current the observer sees, alpha/beta in mA.
     var smo_im_a_ma: i32 = 0;
     var smo_im_b_ma: i32 = 0;
+    /// Duty per phase in permille, commanded phase volts in mV, and the bus in mV.
+    var smo_duty_mil: [3]i32 = .{ 500, 500, 500 };
+    var smo_cmd_mv: [3]i32 = .{ 0, 0, 0 };
+    var smo_vdc_mv: i32 = 0;
 };
 
 /// Values that the ISR keeps around between frames.
@@ -1031,6 +1039,15 @@ pub fn main() !void {
                     @atomicLoad(i32, &telemetry.smo_im_a_ma, .monotonic),
                     @atomicLoad(i32, &telemetry.smo_im_b_ma, .monotonic),
                 });
+                log_line("[smo pwm] duty a/b/c {d}/{d}/{d} permille, command a/b/c {d}/{d}/{d} mV, bus {d} mV\r\n", .{
+                    telemetry.smo_duty_mil[0],
+                    telemetry.smo_duty_mil[1],
+                    telemetry.smo_duty_mil[2],
+                    telemetry.smo_cmd_mv[0],
+                    telemetry.smo_cmd_mv[1],
+                    telemetry.smo_cmd_mv[2],
+                    telemetry.smo_vdc_mv,
+                });
             } else if (build_options.prober and prober.res.cycles == 0) {
                 if (parked_note == 0) {
                     parked_note = 1;
@@ -1345,6 +1362,8 @@ fn smo_tick(ia: f32, ib: f32) void {
     }
     const duty = hfi.svpwm(v_abc, vdc_live);
     set_duty(duty);
+    smo_last_cmd = v_abc;
+    smo_last_duty = duty;
     // The observer is given what the bridge applies after its dead zone, not
     // what was asked for, and the three currents with their sum taken from the
     // two that are measured.
@@ -1396,6 +1415,12 @@ fn smo_tick(ia: f32, ib: f32) void {
         @atomicStore(i32, &telemetry.smo_z_b_mv, @intFromFloat(@round(smo_win.z_sum[1] / nf * 1000.0)), .monotonic);
         @atomicStore(i32, &telemetry.smo_im_a_ma, @intFromFloat(@round(smo_win.i_sum[0] / nf * 1000.0)), .monotonic);
         @atomicStore(i32, &telemetry.smo_im_b_ma, @intFromFloat(@round(smo_win.i_sum[1] / nf * 1000.0)), .monotonic);
+        // Snapshot of the last tick: the command and the duty it became.
+        inline for (0..3) |k| {
+            telemetry.smo_duty_mil[k] = @intFromFloat(@round(smo_last_duty[k] * 1000.0));
+            telemetry.smo_cmd_mv[k] = @intFromFloat(@round(smo_last_cmd[k] * 1000.0));
+        }
+        telemetry.smo_vdc_mv = @intFromFloat(@round(vdc_live * 1000.0));
         @atomicStore(u32, &telemetry.skew, isr_diag.skew, .monotonic);
         smo_win = .{};
         isr_diag.map_seq +%= 1;
