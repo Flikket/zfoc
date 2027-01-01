@@ -144,6 +144,8 @@ const SmoWindow = struct {
     ib_min: f32 = 1e9,
     ib_max: f32 = -1e9,
     emf_max: f32 = 0.0,
+    jumps: u32 = 0,
+    prev_ib: f32 = 0.0,
 };
 var smo_win: SmoWindow = .{};
 /// Median of three on each measured phase current before the observer sees it:
@@ -225,6 +227,11 @@ const telemetry = struct {
     var smo_ia_swing_ma: u32 = 0;
     var smo_ib_swing_ma: u32 = 0;
     var smo_emf_peak_mv: u32 = 0;
+    /// Samples in the window where phase B moved more than 0.5 A from the
+    /// sample before, and the control ticks skipped because JEOC was not set
+    /// on both converters (published with the misses, for the [smo] line).
+    var smo_jumps: u32 = 0;
+    var skew: u32 = 0;
 };
 
 /// Values that the ISR keeps around between frames.
@@ -979,7 +986,11 @@ pub fn main() !void {
                 const sia = @atomicLoad(u32, &telemetry.smo_ia_swing_ma, .monotonic);
                 const sib = @atomicLoad(u32, &telemetry.smo_ib_swing_ma, .monotonic);
                 const sep = @atomicLoad(u32, &telemetry.smo_emf_peak_mv, .monotonic);
-                log_line("[smo] rotor {d}.{d} deg, field {d} deg, speed {d} rad/s, emf {d} mV, valid {d}, isr {d} cyc | last 0.25 s: valid {d}.{d}%, ia swing {d} mA, ib swing {d} mA, emf peak {d} mV\r\n", .{
+                const sjump = @atomicLoad(u32, &telemetry.smo_jumps, .monotonic);
+                const sskew = @atomicLoad(u32, &telemetry.skew, .monotonic);
+                const smiss = @atomicLoad(u32, &telemetry.adc_misses, .monotonic);
+                const sovr = @atomicLoad(u32, &telemetry.overruns, .monotonic);
+                log_line("[smo] rotor {d}.{d} deg, field {d} deg, speed {d} rad/s, emf {d} mV, valid {d}, isr {d} cyc | last 0.25 s: valid {d}.{d}%, ia swing {d} mA, ib swing {d} mA, emf peak {d} mV, ib jumps {d} | miss {d} skew {d} ovr {d}\r\n", .{
                     sd / 10,
                     sd % 10,
                     @divTrunc(sf, 10),
@@ -992,6 +1003,10 @@ pub fn main() !void {
                     sia,
                     sib,
                     sep,
+                    sjump,
+                    smiss,
+                    sskew,
+                    sovr,
                 });
             } else if (build_options.prober and prober.res.cycles == 0) {
                 if (parked_note == 0) {
@@ -1324,6 +1339,8 @@ fn smo_tick(ia: f32, ib: f32) void {
     smo_win.ib_min = @min(smo_win.ib_min, ib);
     smo_win.ib_max = @max(smo_win.ib_max, ib);
     smo_win.emf_max = @max(smo_win.emf_max, finite(smo_obs.emf, 0.0));
+    if (@abs(ib - smo_win.prev_ib) > 0.5) smo_win.jumps += 1;
+    smo_win.prev_ib = ib;
 
     if (isr_ticks % telemetry_div == 0) {
         const deg = finite(smo_obs.angleDeg(), 0.0);
@@ -1341,6 +1358,8 @@ fn smo_tick(ia: f32, ib: f32) void {
         @atomicStore(u32, &telemetry.smo_ia_swing_ma, @intFromFloat((smo_win.ia_max - smo_win.ia_min) * 1000.0 + 0.5), .monotonic);
         @atomicStore(u32, &telemetry.smo_ib_swing_ma, @intFromFloat((smo_win.ib_max - smo_win.ib_min) * 1000.0 + 0.5), .monotonic);
         @atomicStore(u32, &telemetry.smo_emf_peak_mv, @intFromFloat(smo_win.emf_max * 1000.0 + 0.5), .monotonic);
+        @atomicStore(u32, &telemetry.smo_jumps, smo_win.jumps, .monotonic);
+        @atomicStore(u32, &telemetry.skew, isr_diag.skew, .monotonic);
         smo_win = .{};
         isr_diag.map_seq +%= 1;
         @atomicStore(u32, &telemetry.map_seq, isr_diag.map_seq, .monotonic);
