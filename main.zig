@@ -134,6 +134,18 @@ const pulse = @import("pulse.zig");
 var observer: hfi.Observer = undefined;
 /// Sliding mode observer + PLL (-Dsmo): the position estimate when it is on.
 var smo_obs: smo.Observer = undefined;
+/// Statistics of the current map window, filled in smo_tick and published at
+/// the window boundary.
+const SmoWindow = struct {
+    n: u32 = 0,
+    valid: u32 = 0,
+    ia_min: f32 = 1e9,
+    ia_max: f32 = -1e9,
+    ib_min: f32 = 1e9,
+    ib_max: f32 = -1e9,
+    emf_max: f32 = 0.0,
+};
+var smo_win: SmoWindow = .{};
 /// Standstill inductance prober, used instead of the observer's carrier when
 /// `-Dprober` is on.
 var prober: pulse.Prober = pulse.Prober.init(.{}); // initialised in main() by setup_timing()
@@ -202,6 +214,13 @@ const telemetry = struct {
     var smo_omega_mrad: i32 = 0;
     var smo_emf_mv: i32 = 0;
     var smo_valid: u32 = 0;
+    /// Over the last stroke map window (0.25 s): share of ticks with valid set,
+    /// in permille, the swing (max - min) of the two measured phase currents in
+    /// mA, and the peak back-EMF estimate in mV.
+    var smo_valid_permille: u32 = 0;
+    var smo_ia_swing_ma: u32 = 0;
+    var smo_ib_swing_ma: u32 = 0;
+    var smo_emf_peak_mv: u32 = 0;
 };
 
 /// Values that the ISR keeps around between frames.
@@ -947,10 +966,16 @@ pub fn main() !void {
                 // speed in rad/s (from mrad/s), back-EMF in mV. The rotor angle is
                 // in the frame of the applied voltages: what matters is how it
                 // moves, since its offset against the track is fixed.
-                // isr is the measured control period in core cycles: 8396 at
-                // 168 MHz means 20 kHz, 4198 means 40. The observer's dt is the
-                // nominal rate, so this is the number to check it against.
-                log_line("[smo] rotor {d}.{d} deg, field {d} deg, speed {d} rad/s, emf {d} mV, valid {d}, isr {d} cyc\r\n", .{
+                // isr is the measured control period in core cycles: 4198 at
+                // 168 MHz is 40 kHz, the rate the observer's dt is built on.
+                // The last four fields cover the previous 0.25 s: how often the
+                // observer was valid, the swing of the two measured currents, and
+                // the peak back-EMF. They show what the snapshot above cannot.
+                const sp = @atomicLoad(u32, &telemetry.smo_valid_permille, .monotonic);
+                const sia = @atomicLoad(u32, &telemetry.smo_ia_swing_ma, .monotonic);
+                const sib = @atomicLoad(u32, &telemetry.smo_ib_swing_ma, .monotonic);
+                const sep = @atomicLoad(u32, &telemetry.smo_emf_peak_mv, .monotonic);
+                log_line("[smo] rotor {d}.{d} deg, field {d} deg, speed {d} rad/s, emf {d} mV, valid {d}, isr {d} cyc | last 0.25 s: valid {d}.{d}%, ia swing {d} mA, ib swing {d} mA, emf peak {d} mV\r\n", .{
                     sd / 10,
                     sd % 10,
                     @divTrunc(sf, 10),
@@ -958,6 +983,11 @@ pub fn main() !void {
                     se,
                     sv,
                     isr_diag.period_cyc,
+                    sp / 10,
+                    sp % 10,
+                    sia,
+                    sib,
+                    sep,
                 });
             } else if (build_options.prober and prober.res.cycles == 0) {
                 if (parked_note == 0) {
@@ -1280,6 +1310,13 @@ fn smo_tick(ia: f32, ib: f32) void {
         smo.alphaBeta(.{ ia, ib, -(ia + ib) }),
         smo.appliedVolts(duty, vdc_live, build_options.smo_knee),
     );
+    smo_win.n += 1;
+    smo_win.valid += @intFromBool(smo_obs.valid);
+    smo_win.ia_min = @min(smo_win.ia_min, ia);
+    smo_win.ia_max = @max(smo_win.ia_max, ia);
+    smo_win.ib_min = @min(smo_win.ib_min, ib);
+    smo_win.ib_max = @max(smo_win.ib_max, ib);
+    smo_win.emf_max = @max(smo_win.emf_max, finite(smo_obs.emf, 0.0));
 
     if (isr_ticks % telemetry_div == 0) {
         const deg = finite(smo_obs.angleDeg(), 0.0);
@@ -1292,6 +1329,12 @@ fn smo_tick(ia: f32, ib: f32) void {
         publish_telemetry();
     }
     if (isr_ticks % (5 * telemetry_div) == 0) {
+        const n = @max(smo_win.n, 1);
+        @atomicStore(u32, &telemetry.smo_valid_permille, smo_win.valid * 1000 / n, .monotonic);
+        @atomicStore(u32, &telemetry.smo_ia_swing_ma, @intFromFloat((smo_win.ia_max - smo_win.ia_min) * 1000.0 + 0.5), .monotonic);
+        @atomicStore(u32, &telemetry.smo_ib_swing_ma, @intFromFloat((smo_win.ib_max - smo_win.ib_min) * 1000.0 + 0.5), .monotonic);
+        @atomicStore(u32, &telemetry.smo_emf_peak_mv, @intFromFloat(smo_win.emf_max * 1000.0 + 0.5), .monotonic);
+        smo_win = .{};
         isr_diag.map_seq +%= 1;
         @atomicStore(u32, &telemetry.map_seq, isr_diag.map_seq, .monotonic);
     }
