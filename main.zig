@@ -149,9 +149,9 @@ const SmoWindow = struct {
 };
 var smo_win: SmoWindow = .{};
 /// Median of three on each measured phase current before the observer sees it:
-/// a lone bad ADC sample on phase B was kicking the PLL (see smo.Median3).
-var smo_med_a: smo.Median3 = .{};
-var smo_med_b: smo.Median3 = .{};
+/// a bad ADC sample on phase B was kicking the PLL (see smo.Median5).
+var smo_med_a: smo.Median5 = .{};
+var smo_med_b: smo.Median5 = .{};
 /// Standstill inductance prober, used instead of the observer's carrier when
 /// `-Dprober` is on.
 var prober: pulse.Prober = pulse.Prober.init(.{}); // initialised in main() by setup_timing()

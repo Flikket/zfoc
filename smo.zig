@@ -129,35 +129,51 @@ pub fn appliedVolts(duties: vec3, vdc: f32, knee: f32) vec2 {
     return alphaBeta(bridgeVolts(phase, knee));
 }
 
-/// Causal median of the last three samples of one channel. On the bench a
-/// single bad ADC sample of about 2 A on phase B came every few hundred
-/// milliseconds; unfiltered, it reads as a back-EMF of 0.2 V and kicks the
-/// PLL. The median removes a lone sample and delays a step by one sample
-/// (25 us at 40 kHz).
-pub const Median3 = struct {
+/// Causal median of the last five samples of one channel. On the bench, phase B
+/// jumps by about 2.2 A for one or two samples at a time, and the jumps come in
+/// pairs (up, then back down). A median of three removes a lone sample but lets
+/// a two-sample event through: the window showed 227-231 mV back-EMF peaks with
+/// 2-4 jumps each. A median of five removes both. The price is a delay of two
+/// samples (50 us at 40 kHz).
+pub const Median5 = struct {
     x1: f32 = 0.0,
     x2: f32 = 0.0,
+    x3: f32 = 0.0,
+    x4: f32 = 0.0,
 
-    pub fn push(self: *Median3, x: f32) f32 {
-        const m = @max(@min(x, self.x1), @min(@max(x, self.x1), self.x2));
+    pub fn push(self: *Median5, x: f32) f32 {
+        var a = [5]f32{ x, self.x1, self.x2, self.x3, self.x4 };
+        // insertion sort, five elements
+        var i: usize = 1;
+        while (i < 5) : (i += 1) {
+            const v = a[i];
+            var j = i;
+            while (j > 0 and a[j - 1] > v) : (j -= 1) a[j] = a[j - 1];
+            a[j] = v;
+        }
+        self.x4 = self.x3;
+        self.x3 = self.x2;
         self.x2 = self.x1;
         self.x1 = x;
-        return m;
+        return a[2];
     }
 };
 
-test "median of three removes a lone spike and passes a step one sample late" {
-    var f = Median3{};
-    // steady 0.5 A with one 2.5 A glitch
-    const seq = [_]f32{ 0.5, 0.5, 0.5, 2.5, 0.5, 0.5 };
-    var out: [seq.len]f32 = undefined;
-    for (seq, 0..) |x, k| out[k] = f.push(x);
-    for (out[2..]) |y| try std.testing.expectApproxEqAbs(@as(f32, 0.5), y, 1e-6);
+test "median of five removes one- and two-sample spikes, delays a step by two samples" {
+    // steady 0.5 A with a one-sample and a two-sample 2.7 A event
+    const seq = [_]f32{ 0.5, 0.5, 0.5, 2.7, 0.5, 0.5, 0.5, 2.7, 2.7, 0.5, 0.5, 0.5, 0.5, 0.5 };
+    var f = Median5{};
+    for (seq, 0..) |x, k| {
+        const y = f.push(x);
+        if (k >= 4) try std.testing.expectApproxEqAbs(@as(f32, 0.5), y, 1e-6);
+    }
 
-    // a step from 0 to 1 A comes through one sample late
-    var g = Median3{};
+    // a step from 0 to 1 A comes through two samples late
+    var g = Median5{};
     try std.testing.expectEqual(@as(f32, 0.0), g.push(0.0));
     try std.testing.expectEqual(@as(f32, 0.0), g.push(0.0));
+    try std.testing.expectEqual(@as(f32, 0.0), g.push(0.0));
+    try std.testing.expectEqual(@as(f32, 0.0), g.push(1.0));
     try std.testing.expectEqual(@as(f32, 0.0), g.push(1.0));
     try std.testing.expectEqual(@as(f32, 1.0), g.push(1.0));
 }
